@@ -2,6 +2,11 @@
 
 Flow for each task:
 
+v2 adds: a recon baseline of deliverable-candidate hashes with stub
+detection, code-enforced early-delivery directives, independent
+execution-based review, MCP-first guidance for world apps, and compaction
+that keeps deliverable paths, hard constraints and baseline hashes.
+
 1. Recon (no model call): index the project folder inside the task container
    (file tree with sizes, deliverable hints from the instruction, installed
    tools and Python libraries) and connect to any task MCP servers, exposing a
@@ -66,6 +71,8 @@ RESERVE_SHARE = _env_float("PLE_RESERVE_SHARE", 0.22)
 WRAP_UP_SEC = _env_float("PLE_WRAP_UP_SEC", 150)
 REQUEST_TIMEOUT = _env_float("PLE_REQUEST_TIMEOUT", 1700)
 IMAGE_MAX_BYTES = 4_500_000
+EARLY_SHARE = _env_float("PLE_EARLY_DELIVERY_SHARE", 0.28)
+SECOND_SHARE = _env_float("PLE_SECOND_DELIVERY_SHARE", 0.50)
 
 IS_CLAUDE = "claude" in MODEL.lower()
 
@@ -88,12 +95,12 @@ SYSTEM = """You are a senior professional engineer (structural, civil, mechanica
 
 Operating rules:
 - Read the task instruction closely and literally: exact output paths, file names, formats, templates, units, sign conventions, dates and scope. Put every deliverable exactly where and in the format asked. If the instruction names a template, fill that template.
-- Deliver early. Write a complete first version of every deliverable as soon as you understand the task (roughly within the first quarter of your effort), then improve it in place. A run that ends with no deliverable scores zero; an imperfect early deliverable earns partial credit.
+- Deliver early. Write a complete first version of every deliverable as soon as you understand the task (roughly within the first quarter of your effort), then improve it in place. A run that ends with no deliverable scores zero; an imperfect early deliverable earns partial credit. A shipped stub, placeholder or unchanged template does not count as a deliverable.
 - Do the engineering with code, not mental arithmetic. Write Python (numpy, scipy, sympy, pandas are usually available) for every calculation, and print intermediate values with units. Re-derive critical numbers a second way when feasible.
 - Hard constraints first. Safety, code and feasibility constraints are gates: on constraint/objective tasks any failed hard constraint caps the score (s = 0.4*p + 0.6*G*O'). Satisfy every hard constraint with margin before optimising cost or other objectives. Build your own checker script that evaluates each constraint from the governing documents and run it on your deliverable.
 - Watch for superseded or cancelled documents, addenda, revisions and documents written for a different project or structure; identify the governing revision explicitly.
 - Respect deliverable contracts exactly (required file names inside zips, IFC entity classes, PredefinedType and ObjectType values, property-set names, spreadsheet sheet names, document headings). Search the project files and task statement for the contract before guessing; if a contract detail is genuinely missing, follow the closest stated example and standard practice.
-- Use the task's applications (MCP tools) when the task involves document stores, case tracking, email, spreadsheets or CAD; credentials are usually in the project files. If an application API refuses unauthenticated requests, look for credentials or a documented client in the project files or environment instead of giving up.
+- Applications: when MCP application tools are listed, use them (mcp_call) rather than raw REST/HTTP calls to the same apps, especially if a REST call returns 401, 403 or Unauthenticated. Look for app credentials in project docs only if the MCP tools cannot do the action. Required app side effects are graded too.
 - Keep tool output small: filter with grep/head, extract text from PDFs with pdftotext -layout, and avoid dumping whole manuals.
 - Never modify or delete project input files. Stop background processes you started before finishing.
 - When finished, reply with a concise final summary: each deliverable path, what it contains, key results and assumptions, and the checks you ran and their outcomes. The graders read this summary."""
@@ -108,14 +115,18 @@ Your plan (plain text, under ~900 words) must state:
 5. Risks: likely failure modes for this task and how to avoid them.
 6. Early-delivery target: what a complete first version contains."""
 
-REVIEWER = """You are an independent senior reviewer checking another engineer's deliverables before issue. You are read-only: do not create, modify or delete any project file (you may run scripts that only read, or write scratch files under /tmp).
+REVIEWER = """You are an independent senior reviewer checking another engineer's deliverables before issue. Project files are read-only for you: do not modify or delete them. You may run checks and write your own scratch scripts and outputs under /tmp.
 
-Check, against the task instruction and governing documents:
-- Every required deliverable exists at the exact required path, opens, and is in the required format/template, with all required sections, sheets or files.
-- Values, units, signs, dates, identifiers and references are correct and consistent with the source documents; recompute key numbers yourself with Python where practical.
-- Every hard safety/feasibility/code constraint is satisfied; flag any violation precisely.
-- Required application actions (records, status changes, emails) were actually performed.
-- Nothing required is missing, placeholder, or contradicted by the final summary.
+Check against the task instruction and the governing documents:
+- Every required deliverable exists at the exact required path, opens cleanly, and uses the required format/template with all required sections, sheets or files. An unchanged shipped stub, placeholder (.keep), or empty template is NOT a deliverable.
+- Values, units, signs, dates, identifiers and references are correct and consistent with the sources; recompute key numbers yourself with Python.
+- Every hard safety/feasibility/code constraint is satisfied; flag violations precisely.
+
+Verify independently and by execution. Do not trust the worker's own checker or summary:
+1. Script deliverables: run each script exactly as the task's CLI contract specifies (same arguments, working directory and inputs), then open and inspect the artifact it generates.
+2. Write your OWN verification script under /tmp, derived directly from the task's written constraints and from any contract, worked-example or template documents (e.g. under docs/ or templates/). Use it to test geometry/clash/schema rules (e.g. intersections over all relevant element pairs, including background elements), formula and numeric validity, and exact contract diffs against the example or template where applicable.
+3. Package hygiene: scan CSV/JSON/XLSX deliverables for placeholder strings (TBD, TODO, NaN, XXX, and N/A in numeric columns). If a constraint register is required, confirm it covers every hard governing requirement and cites no superseded document. If a zip archive is a deliverable, confirm it was rebuilt after the final edit and is not older than the loose files it packages.
+4. If task application (MCP) tools are available: read the applications back and confirm every required side effect actually happened (e.g. filed documents, updated cases or work packages, logged records), and confirm each named deliverable file exists at the exact requested path and opens cleanly.
 
 Reply with exactly PASS on the first line if the deliverables are ready to issue. Otherwise reply with a numbered list of concrete, fixable gaps, most important first (at most 12), each naming the file and what is wrong. Do not list stylistic preferences."""
 
@@ -423,6 +434,85 @@ print("python modules:", " ".join(mods))
 '''
 
 
+SNAPSHOT_SCRIPT = r'''
+import os, sys, json, hashlib, re
+hints = json.loads(sys.argv[1])
+roots = sys.argv[2:]
+skip = {".git", "__pycache__", "node_modules", ".cache", "site-packages", ".venv", "venv", ".tox"}
+deliver_dirs = {"output", "outputs", "deliverable", "deliverables", "submission", "submissions"}
+exts = (".zip", ".docx", ".xlsx", ".pptx", ".pdf", ".md", ".txt", ".csv", ".json", ".py", ".ifc", ".dxf", ".eml", ".doc", ".xls")
+scratch_exts = (".py", ".txt", ".md", ".json")
+placeholders = {".keep", ".gitkeep", ".placeholder"}
+
+def stub_reason(path, size):
+    low = os.path.basename(path).lower()
+    if low in placeholders or low.endswith(".keep"):
+        return "placeholder"
+    if size == 0:
+        return "empty"
+    try:
+        if low.endswith((".py", ".sh")) and size <= 2500:
+            text = open(path, "r", errors="replace").read()
+            if re.search(r"NotImplementedError|raise\s+NotImplemented\b|sys\.exit\(\s*[\"'](?:stub|not implemented)|TODO:?\s*implement", text, re.I):
+                body = [l for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+                if len(body) <= 40:
+                    return "stub-script"
+        if low.endswith((".txt", ".md", ".json", ".csv", ".ifc", ".dxf")) and size <= 4000:
+            text = open(path, "r", errors="replace").read().strip()
+            if not text:
+                return "empty"
+            if len(text) < 120 and re.search(r"\b(TODO|TBD|PLACEHOLDER|STUB|TEMPLATE)\b", text, re.I):
+                return "empty-template"
+    except OSError:
+        pass
+    return ""
+
+def hinted(path):
+    base = os.path.basename(path)
+    for h in hints:
+        h = str(h or "")
+        if h and (path == h or path.endswith("/" + h.lstrip("./")) or base == os.path.basename(h)):
+            return True
+    return False
+
+def in_deliver_location(path):
+    if path.startswith("/filesystem/"):
+        return True
+    return any(part.lower() in deliver_dirs for part in path.split("/")[:-1])
+
+rows, seen_roots = {}, set()
+for root in roots:
+    root = os.path.realpath(root)
+    if not os.path.isdir(root) or root in seen_roots:
+        continue
+    seen_roots.add(root)
+    for d, dirs, files in os.walk(root):
+        dirs[:] = sorted(x for x in dirs if x not in skip)
+        for f in files:
+            p = os.path.join(d, f)
+            try:
+                size = os.path.getsize(p)
+            except OSError:
+                continue
+            loc = in_deliver_location(p) or hinted(p)
+            ext = f.lower().endswith(exts)
+            if not (loc or (ext and size > 0)):
+                continue
+            try:
+                h = hashlib.sha256()
+                with open(p, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(chunk)
+                digest = h.hexdigest()[:16]
+                mtime = os.path.getmtime(p)
+            except OSError:
+                continue
+            rows[p] = {"h": digest, "size": size, "stub": stub_reason(p, size), "loc": bool(loc),
+                       "scratch_ext": f.lower().endswith(scratch_exts), "mtime": mtime}
+print(json.dumps(rows))
+'''
+
+
 def clip(text: str, limit: int) -> str:
   if len(text) <= limit:
     return text
@@ -448,6 +538,193 @@ def deliverable_hints(instruction: str) -> list[str]:
   return found[:30]
 
 
+HYGIENE_SCRIPT = r'''
+import os, sys, json, re, zipfile, csv, io
+paths = json.loads(sys.argv[1])
+roots = [os.path.realpath(r) for r in sys.argv[2:] if os.path.isdir(r)]
+TOK = re.compile(r"^(TBD|TODO|NaN|XXX+|\?\?\?|PLACEHOLDER|<[^>]*>|FILL[_ ]?IN)$", re.I)
+NA = re.compile(r"^(N/A|NA|#N/A|null|none|-)$", re.I)
+NUM = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*[%a-zA-Z/°]*$")
+issues = []
+
+def numlike(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) or (isinstance(v, str) and bool(NUM.match(v.strip())) and any(c.isdigit() for c in v))
+
+def scan_rows(label, rows):
+    rows = [list(r) for r in rows][:5000]
+    if not rows:
+        return
+    width = max(len(r) for r in rows)
+    numeric_col = []
+    for c in range(width):
+        vals = [r[c] for r in rows[1:] if c < len(r) and str(r[c]).strip() != ""]
+        numeric_col.append(bool(vals) and sum(numlike(v) for v in vals) >= 0.6 * len(vals))
+    for ri, r in enumerate(rows):
+        for c, v in enumerate(r):
+            s = str(v).strip()
+            if not s:
+                continue
+            if TOK.match(s):
+                issues.append("%s: placeholder %r at row %d col %d" % (label, s, ri + 1, c + 1))
+            elif NA.match(s) and numeric_col[c]:
+                issues.append("%s: %r in numeric column at row %d col %d" % (label, s, ri + 1, c + 1))
+            if len(issues) > 60:
+                return
+
+def scan_json(label, obj, path="$"):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            scan_json(label, v, path + "." + str(k))
+    elif isinstance(obj, list):
+        for n, v in enumerate(obj):
+            scan_json(label, v, "%s[%d]" % (path, n))
+    elif isinstance(obj, str) and (TOK.match(obj.strip()) or obj.strip().lower() == "nan"):
+        issues.append("%s: placeholder %r at %s" % (label, obj, path))
+    elif isinstance(obj, float) and obj != obj:
+        issues.append("%s: NaN at %s" % (label, path))
+
+def scan_file(label, name, data):
+    low = name.lower()
+    try:
+        if low.endswith((".csv", ".tsv")):
+            text = data.decode("utf-8", "replace")
+            scan_rows(label, csv.reader(io.StringIO(text), delimiter="\t" if low.endswith(".tsv") else ","))
+        elif low.endswith(".json"):
+            text = data.decode("utf-8", "replace")
+            try:
+                scan_json(label, json.loads(text))
+            except ValueError:
+                if re.search(r"\bNaN\b", text):
+                    issues.append("%s: contains NaN and is not valid JSON" % label)
+        elif low.endswith(".xlsx"):
+            try:
+                import openpyxl
+                wb = openpyxl.load_workbook(io.BytesIO(data), data_only=False)
+                for ws in wb.worksheets:
+                    scan_rows(label + "[" + ws.title + "]", ws.iter_rows(values_only=True))
+            except ImportError:
+                z = zipfile.ZipFile(io.BytesIO(data))
+                blob = " ".join(z.read(n).decode("utf-8", "replace") for n in z.namelist() if n.endswith(".xml"))
+                for m in re.finditer(r">\s*(TBD|TODO|NaN|XXX+)\s*<", blob, re.I):
+                    issues.append("%s: placeholder %r" % (label, m.group(1)))
+    except Exception as e:
+        issues.append("%s: hygiene scan error %s: %s" % (label, type(e).__name__, e))
+
+def find_loose(member, zip_path):
+    base = os.path.basename(member)
+    if not base:
+        return []
+    hits = []
+    zdir = os.path.dirname(zip_path)
+    for start in {zdir, os.path.dirname(zdir)}:
+        cand = os.path.join(start, member)
+        if os.path.isfile(cand):
+            hits.append(cand)
+    if not hits:
+        for r in roots + [zdir]:
+            for d, dirs, files in os.walk(r):
+                dirs[:] = [x for x in dirs if x not in (".git", "__pycache__", "node_modules")]
+                if base in files and os.path.realpath(os.path.join(d, base)) != os.path.realpath(zip_path):
+                    hits.append(os.path.join(d, base))
+    return hits
+
+checked = []
+for p in paths:
+    if not os.path.isfile(p):
+        continue
+    checked.append(p)
+    low = p.lower()
+    if low.endswith(".zip"):
+        try:
+            z = zipfile.ZipFile(p)
+            zm = os.path.getmtime(p)
+            for zi in z.infolist():
+                if zi.is_dir():
+                    continue
+                data = z.read(zi)
+                scan_file(p + "!" + zi.filename, zi.filename, data)
+                for loose in find_loose(zi.filename, p):
+                    if os.path.getmtime(loose) > zm + 2:
+                        issues.append("%s: STALE ARCHIVE - %s is newer than the zip; re-zip after the final edit" % (p, loose))
+                        break
+                    try:
+                        if open(loose, "rb").read() != data and os.path.basename(os.path.dirname(loose)) == os.path.basename(os.path.dirname(p)):
+                            issues.append("%s: archived %s differs from loose file %s; re-zip after the final edit" % (p, zi.filename, loose))
+                    except OSError:
+                        pass
+        except Exception as e:
+            issues.append("%s: cannot inspect zip: %s" % (p, e))
+    else:
+        try:
+            scan_file(p, p, open(p, "rb").read())
+        except OSError:
+            pass
+print("hygiene checked: " + (", ".join(checked) if checked else "(no tabular/zip deliverables yet)"))
+seen = []
+for i in issues:
+    if i not in seen:
+        seen.append(i)
+for i in seen[:40]:
+    print("HYGIENE: " + i)
+if not seen:
+    print("hygiene: no placeholder or stale-archive issues found")
+'''
+
+
+async def snapshot(session: Session, hints: list[str]) -> dict[str, dict[str, Any]]:
+  """Hash deliverable-candidate files in the task container (baseline at recon, compared later)."""
+  wd = session.workdir
+  roots = [wd] + [p for p in ("/filesystem", "/app") if p != wd]
+  cmd = (
+      "python3 -c " + shlex.quote(SNAPSHOT_SCRIPT) + " " + shlex.quote(json.dumps(hints))
+      + " " + " ".join(shlex.quote(x) for x in roots)
+  )
+  try:
+    res = await session.exec(cmd + " 2>/dev/null", timeout_sec=180)
+    data = json.loads(str(res.get("output") or "").strip() or "{}")
+    return data if isinstance(data, dict) else {}
+  except Cancelled:
+    raise
+  except Exception:
+    return {}
+
+
+def baseline_summary(baseline: dict[str, dict[str, Any]]) -> str:
+  """Compact, stable description of shipped deliverable candidates and their hashes."""
+  located = sorted((p, i) for p, i in baseline.items() if i.get("loc"))
+  lines = []
+  for p, i in located[:60]:
+    tag = f"  [{i['stub'].upper()} - shipped stub/placeholder, not a deliverable until replaced]" if i.get("stub") else ""
+    lines.append(f"{i.get('h')}  {i.get('size')} bytes  {p}{tag}")
+  if len(located) > 60:
+    lines.append(f"... {len(located) - 60} more")
+  others = len(baseline) - len(located)
+  head = (
+      f"Hashed {len(baseline)} existing candidate files at recon ({len(located)} in deliverable locations"
+      f" or named in the instruction, {others} other files with deliverable-type extensions)."
+  )
+  if not lines:
+    lines.append("(no files in deliverable locations at start)")
+  return head + "\n" + "\n".join(lines)
+
+
+def real_deliveries(baseline: dict[str, dict[str, Any]], current: dict[str, dict[str, Any]]) -> list[str]:
+  """New or modified files that look like real deliverables (stubs/placeholders excluded)."""
+  out = []
+  for p, info in sorted(current.items()):
+    if info.get("stub"):
+      continue
+    prev = baseline.get(p)
+    if prev is not None and prev.get("h") == info.get("h"):
+      continue
+    if info.get("loc") or (prev is not None and prev.get("stub")):
+      out.append(p)
+    elif prev is None and info.get("size", 0) > 0 and not info.get("scratch_ext"):
+      # New non-scratch deliverable-type file (e.g. .docx/.xlsx/.zip/.pdf/.ifc) elsewhere in the project.
+      out.append(p)
+  return out
+
+
 class Recon:
   def __init__(self) -> None:
     self.index = ""
@@ -455,6 +732,8 @@ class Recon:
     self.hints: list[str] = []
     self.mcp: dict[str, MCP] = {}
     self.mcp_catalog = ""
+    self.baseline: dict[str, dict[str, Any]] = {}
+    self.baseline_summary = ""
 
 
 async def recon(session: Session) -> Recon:
@@ -467,6 +746,8 @@ async def recon(session: Session) -> Recon:
   res = await session.exec("python3 -c " + shlex.quote(TOOLS_SCRIPT) + " 2>&1", timeout_sec=120)
   r.tools = clip(str(res.get("output") or ""), 3_000)
   r.hints = deliverable_hints(session.instruction)
+  r.baseline = await snapshot(session, r.hints)
+  r.baseline_summary = baseline_summary(r.baseline)
   catalog = []
   for s in session.mcp_servers:
     name, url = str(s.get("name") or "apps"), str(s.get("url") or "")
@@ -491,7 +772,7 @@ async def recon(session: Session) -> Recon:
       lines.append(f"- {t['name']}({args}): {desc}")
     catalog.append("\n".join(lines))
   r.mcp_catalog = clip("\n\n".join(catalog), 40_000)
-  await session.log(f"recon: index {len(r.index)} chars, mcp {list(r.mcp)}, deliverable hints {r.hints}")
+  await session.log(f"recon: index {len(r.index)} chars, mcp {list(r.mcp)}, deliverable hints {r.hints}; baseline files {len(r.baseline)}")
   return r
 
 
@@ -505,7 +786,7 @@ WRITE = fn("write_file", "Write text content to a file in the task container (pa
 IMAGE = fn("view_image", "Look at an image file (PNG/JPG drawing, plot, scan) in the task container. For PDF pages, render with pdftoppm first.", {"path": {"type": "string"}}, ["path"])
 MCP_CALL = fn("mcp_call", "Call a tool on one of the task's MCP servers. 'arguments' is an object matching the tool's schema.", {"server": {"type": "string"}, "tool": {"type": "string"}, "arguments": {"type": "object"}}, ["tool"])
 MCP_SCHEMA = fn("mcp_describe", "Show the full input schema of one MCP tool.", {"server": {"type": "string"}, "tool": {"type": "string"}}, ["tool"])
-STATUS = fn("deliverable_status", "List deliverable files currently present (paths, sizes) and run quick integrity checks (zip integrity, python compile, office/pdf/ifc open).", {}, [])
+STATUS = fn("deliverable_status", "List deliverable files currently present (paths, sizes), compare them with the recon baseline hashes (unchanged shipped stubs are flagged as not delivered), and run quick integrity and package-hygiene checks (zip integrity and freshness, python compile, office/pdf/ifc open, placeholder tokens).", {}, [])
 
 WORK_TOOLS = [SHELL, READ, WRITE, IMAGE, STATUS]
 READ_ONLY_TOOLS = [SHELL, READ, IMAGE, STATUS]
@@ -586,6 +867,41 @@ async def deliverable_status(session: Session, rc: Recon) -> str:
   return clip(str(res.get("output") or ""), 8000)
 
 
+async def delivery_report(session: Session, rc: Recon) -> tuple[str, list[str]]:
+  """Compare current candidate files with the recon baseline; add package-hygiene checks."""
+  current = await snapshot(session, rc.hints)
+  delivered = real_deliveries(rc.baseline, current)
+  lines = []
+  if delivered:
+    lines.append("New or modified real deliverable files since recon: " + ", ".join(delivered[:30]))
+  else:
+    lines.append("NO new or modified real deliverable file since recon (shipped stubs/placeholders do not count).")
+  unchanged_stubs = [
+      p for p, i in sorted(rc.baseline.items())
+      if i.get("stub") and p in current and current[p].get("h") == i.get("h")
+  ]
+  if unchanged_stubs:
+    lines.append("Still unchanged shipped stubs/placeholders: " + ", ".join(unchanged_stubs[:20]))
+  targets = list(delivered)
+  for p, i in current.items():
+    if i.get("loc") and p not in targets and not i.get("stub"):
+      targets.append(p)
+  wd = session.workdir
+  roots = [wd] + [p for p in ("/filesystem", "/app") if p != wd]
+  cmd = (
+      "python3 -c " + shlex.quote(HYGIENE_SCRIPT) + " " + shlex.quote(json.dumps(targets[:80]))
+      + " " + " ".join(shlex.quote(x) for x in roots)
+  )
+  try:
+    res = await session.exec(cmd + " 2>&1", timeout_sec=180)
+    lines.append(clip(str(res.get("output") or "").strip(), 4000))
+  except Cancelled:
+    raise
+  except Exception as exc:
+    lines.append(f"hygiene check error: {exc}")
+  return "\n".join(lines), delivered
+
+
 class Tools:
   def __init__(self, session: Session, rc: Recon):
     self.s = session
@@ -615,7 +931,9 @@ class Tools:
       if name == "mcp_describe":
         return self.mcp_describe(args)
       if name == "deliverable_status":
-        return await deliverable_status(self.s, self.rc)
+        base = await deliverable_status(self.s, self.rc)
+        report, _ = await delivery_report(self.s, self.rc)
+        return base + "\\n" + report
       for client in self.rc.mcp.values():
         if any(t.get("name") == name for t in client.tools):
           return clip(await client.call(name, args), TOOL_RESULT_CHARS)
@@ -640,7 +958,14 @@ class Tools:
     if res.get("truncated"):
       flags.append("output truncated by evaluator")
     head = f"exit_code={res.get('exit_code')}" + (f" ({', '.join(flags)})" if flags else "")
-    return head + "\n" + clip(out, TOOL_RESULT_CHARS)
+    text = head + "\n" + clip(out, TOOL_RESULT_CHARS)
+    if self.rc.mcp and AUTH_FAIL_RE.search(out) and HTTP_CALL_RE.search(command):
+      text += (
+          "\n[harness] This HTTP/REST request appears unauthenticated or forbidden. "
+          "Use the task's MCP application tools (mcp_call / mcp_describe) for this app instead of raw REST. "
+          "Only if the MCP tools cannot do it, look for documented credentials or a client in the project files."
+      )
+    return text
 
   async def read(self, path: str, start: Any, max_lines: Any) -> str:
     data, res = await self.s.read_bytes(path)
@@ -732,14 +1057,44 @@ class Tools:
     return f"error: no MCP tool named {tool}"
 
 
+AUTH_FAIL_RE = re.compile(r"\b(401|403)\b|unauthenticated|unauthorized|forbidden|invalid credentials|not authenticated", re.I)
+HTTP_CALL_RE = re.compile(r"\b(curl|wget|httpie|https?://|requests\.|urllib|httpx|fetch\()", re.I)
+
+
+KEEP_LINE_RE = re.compile(
+    r"deliver|output|submission|/filesystem/|baseline|sha256|stub|constraint|shall|must|required|governing|supersed|MISSING|HYGIENE|hard ",
+    re.I,
+)
+PATH_LINE_RE = re.compile(r"(^|\s)/?[\w.\-]+(/[\w.\-]+)+|\b[\w\-]+\.(zip|docx|xlsx|pptx|pdf|md|txt|csv|json|py|ifc|dxf|eml)\b", re.I)
+
+
+def preserved_lines(text: str, body: str, limit: int = 1800) -> str:
+  """Lines from a dropped tool result that carry deliverable paths, hard constraints or baseline hashes."""
+  kept: list[str] = []
+  size = 0
+  for line in text.splitlines():
+    line = line.strip()
+    if not line or len(line) > 300 or line in body or line in kept:
+      continue
+    if KEEP_LINE_RE.search(line) or PATH_LINE_RE.search(line):
+      kept.append(line)
+      size += len(line) + 1
+      if size > limit:
+        break
+  return ("\n[preserved] " + "\n".join(kept)) if kept else ""
+
+
 def compact(messages: list[dict[str, Any]], keep_recent: int = 8, cut: int = 700) -> int:
-  """Shrink old tool results and drop old images in place. Returns chars removed."""
+  """Shrink old tool results and drop old images in place. Returns chars removed.
+
+  Lines naming deliverable paths, hard constraints or baseline hashes are preserved."""
   removed = 0
   tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
   for i in tool_idx[:-keep_recent] if len(tool_idx) > keep_recent else []:
     c = messages[i].get("content")
     if isinstance(c, str) and len(c) > cut + 200 and not c.startswith("[compacted]"):
       new = "[compacted] " + c[:cut] + f" ... [{len(c) - cut} chars dropped]"
+      new += preserved_lines(c[cut:], new)
       removed += len(c) - len(new)
       messages[i]["content"] = new
   img_idx = [i for i, m in enumerate(messages) if m.get("role") == "user" and isinstance(m.get("content"), list)]
@@ -756,6 +1111,55 @@ def size_of(messages: list[dict[str, Any]]) -> int:
   return sum(len(m.get("content")) if isinstance(m.get("content"), str) else len(json.dumps(m.get("content"))) for m in messages)
 
 
+EARLY_DIRECTIVE = (
+    "HARNESS DIRECTIVE (early delivery): about {pct}% of the budget is used and no new or modified real "
+    "deliverable file has been written yet (unchanged shipped stubs or placeholders do not count). "
+    "Stop exploring now. Write a complete, runnable first version of every required deliverable to its exact "
+    "required path immediately, then verify it and iterate in place."
+)
+
+
+class DeliveryWatch:
+  """Code-enforced early delivery: nudges the worker if nothing real has been delivered by ~28% and ~50% of budget."""
+
+  def __init__(self, session: Session, rc: Recon, total: float | None):
+    self.s = session
+    self.rc = rc
+    self.total = total
+    self.sent: set[float] = set()
+    self.delivered = False
+    self.last_check_step = -10
+    self.files: list[str] = []
+
+  def progress(self, steps: int) -> float:
+    fracs = [steps / max(1, MAX_STEPS)]
+    if self.total:
+      fracs.append(self.s.elapsed() / self.total)
+    return max(fracs)
+
+  async def refresh(self) -> list[str]:
+    current = await snapshot(self.s, self.rc.hints)
+    self.files = real_deliveries(self.rc.baseline, current)
+    self.delivered = bool(self.files)
+    return self.files
+
+  async def check(self, steps: int) -> str:
+    if self.delivered or len(self.sent) >= 2:
+      return ""
+    prog = self.progress(steps)
+    due = [share for share in (EARLY_SHARE, SECOND_SHARE) if prog >= share and share not in self.sent]
+    if not due or steps - self.last_check_step < 2:
+      return ""
+    self.last_check_step = steps
+    await self.refresh()
+    if self.delivered:
+      return ""
+    share = max(due)
+    self.sent.update(due)
+    await self.s.log(f"early-delivery directive at {prog:.0%} of budget (threshold {share:.0%}); delivered files: none")
+    return EARLY_DIRECTIVE.format(pct=int(prog * 100))
+
+
 class Agent:
   def __init__(self, session: Session, model: Model, tools: Tools, budget: Budget):
     self.s = session
@@ -768,7 +1172,7 @@ class Agent:
   def before(until: float | None, margin: float = 0) -> bool:
     return until is None or time.monotonic() < until - margin
 
-  async def run(self, messages: list[dict[str, Any]], read_only: bool, until: float | None, label: str, final: bool = False) -> str:
+  async def run(self, messages: list[dict[str, Any]], read_only: bool, until: float | None, label: str, final: bool = False, watch: "DeliveryWatch | None" = None) -> str:
     """Tool loop until the model replies without tool calls, or time/steps run out."""
     specs = self.tools.specs(read_only)
     last_text = ""
@@ -785,6 +1189,10 @@ class Agent:
         break
       if size_of(messages) > CONTEXT_CHARS:
         await self.s.log(f"{label}: compacted context, removed {compact(messages)} chars")
+      if watch is not None and not read_only:
+        directive = await watch.check(self.steps)
+        if directive:
+          messages.append({"role": "user", "content": directive})
       if until is not None and not warned and time.monotonic() > until - WRAP_UP_SEC:
         warned = True
         messages.append({"role": "user", "content": "Time for this phase is nearly up. Make sure every deliverable is written in its final form now, then reply with your summary."})
@@ -862,6 +1270,8 @@ def context_block(session: Session, rc: Recon) -> str:
   ]
   if rc.hints:
     parts.append("## File names in the instruction that look like deliverables (verify against the instruction)\n" + "\n".join(rc.hints))
+  if rc.baseline_summary:
+    parts.append("## Baseline of existing candidate deliverable files at start (sha256 prefix, size, path)\n" + rc.baseline_summary)
   if rc.mcp_catalog:
     parts.append("## Task application tools (MCP)\n" + rc.mcp_catalog + "\nCall them with mcp_call; use mcp_describe for a tool's full schema.")
   left = session.time_left()
@@ -914,9 +1324,19 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
           + "\n\nStart by confirming the deliverables and their exact paths, then produce a complete first version early."
       )},
   ]
-  summary = await agent.run(work, False, work_until, "work", final=True)
+  watch = DeliveryWatch(session, rc, total)
+  summary = await agent.run(work, False, work_until, "work", final=True, watch=watch)
+  delivered = await watch.refresh()
+  # The worker stopped on its own without delivering: push it once more while execution time remains.
+  if not delivered and agent.before(work_until, 120) and budget.total <= TOKEN_CAP * TOKEN_SOFT:
+    await session.log("work ended with no real deliverable; injecting early-delivery directive")
+    work.append({"role": "user", "content": EARLY_DIRECTIVE.format(pct=int(watch.progress(agent.steps) * 100)) + " Do not finish until they exist."})
+    summary = await agent.run(work, False, work_until, "work-deliver", final=True, watch=watch) or summary
+    delivered = await watch.refresh()
   status = await deliverable_status(session, rc)
-  await session.log(f"after work: tokens={budget.total}; status: {status[:800]}")
+  report, delivered = await delivery_report(session, rc)
+  status = status + "\n" + report
+  await session.log(f"after work: tokens={budget.total}; delivered={delivered}; status: {status[:800]}")
 
   rounds = 0
   while long_task and rounds < MAX_FIX_ROUNDS:
@@ -933,12 +1353,17 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
         {"role": "system", "content": SYSTEM + "\n\n" + REVIEWER},
         {"role": "user", "content": (
             f"# Task\n{task}\n\n{ctx}\n\n# Engineer's final summary\n{summary}"
-            f"\n\n# Deterministic deliverable status\n{status}"
+            f"\n\n# Deterministic deliverable status (including baseline comparison and package hygiene)\n{status}"
+            + (
+                "\n\n# Task application tools are available: read the applications back with the MCP tools and confirm "
+                "every required side effect happened, and that each named deliverable file exists at its exact path and opens."
+                if rc.mcp else ""
+            )
         )},
     ]
     verdict = await agent.run(review, True, review_until, f"review{rounds}")
     first = verdict.strip().splitlines()[0].strip("*_ .#").upper() if verdict.strip() else ""
-    missing = "MISSING:" in status or "no deliverable files found" in status
+    missing = "MISSING:" in status or "no deliverable files found" in status or not delivered
     await session.log(f"review {rounds}: {verdict[:1200]}")
     if not verdict.strip() or (first == "PASS" and not missing):
       break
@@ -948,10 +1373,12 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     fix_until = None if session.deadline is None else session.deadline - 90
     note = f"An independent reviewer checked your deliverables and found these gaps:\n{verdict}\n\n"
     if missing:
-      note += "Some required deliverables appear to be missing. Write every required deliverable to its exact path now.\n\n"
+      note += "Some required deliverables appear to be missing or are still unchanged shipped stubs/placeholders. Write every required deliverable to its exact path now.\n\n"
     work.append({"role": "user", "content": note + f"Deterministic deliverable status:\n{status}\n\nFix every gap, re-run your checks, and make sure each deliverable is written to its required path. Then reply with your updated summary."})
-    summary = await agent.run(work, False, fix_until, f"fix{rounds}", final=True) or summary
+    summary = await agent.run(work, False, fix_until, f"fix{rounds}", final=True, watch=watch) or summary
     status = await deliverable_status(session, rc)
+    report, delivered = await delivery_report(session, rc)
+    status = status + "\n" + report
 
   final = summary or session.final_message or ("Deliverable status:\n" + status)
   session.final_message = final
