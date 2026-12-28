@@ -157,6 +157,7 @@ class Budget:
 class ModelError(Exception):
   retryable = False
   context_full = False
+  retry_after: float | None = None
 
 
 def _mark_cache(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -202,12 +203,64 @@ class Model:
       except ModelError as exc:
         if not exc.retryable or attempt >= len(waits):
           raise
-        wait = waits[attempt]
+        wait = float(waits[attempt])
+        if exc.retry_after is not None:
+          wait = min(180.0, max(wait, exc.retry_after))
         attempt += 1
         if deadline is not None and time.monotonic() + wait > deadline:
           raise
-        await self.session.log(f"model retry {attempt} in {wait}s: {str(exc)[:300]}")
+        await self.session.log(f"model retry {attempt} in {wait:.1f}s: {str(exc)[:300]}")
         await asyncio.sleep(wait)
+
+  @staticmethod
+  def _merge_extra(existing: Any, incoming: Any) -> Any:
+    if incoming is None:
+      return existing
+    if isinstance(existing, dict) and isinstance(incoming, dict):
+      merged = dict(existing)
+      merged.update(incoming)
+      return merged
+    return incoming
+
+  @staticmethod
+  def _parse_json_reply(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    choices = data.get("choices") or []
+    choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+    msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    c = msg.get("content")
+    if isinstance(c, str):
+      text = c
+    elif isinstance(c, list):
+      text = "".join(p["text"] for p in c if isinstance(p, dict) and isinstance(p.get("text"), str))
+    else:
+      text = ""
+    tool_calls: list[dict[str, Any]] = []
+    for i, tc in enumerate(msg.get("tool_calls") or []):
+      if not isinstance(tc, dict):
+        continue
+      f = tc.get("function") or {}
+      name = f.get("name") or ""
+      if not name:
+        continue
+      raw_args = f.get("arguments")
+      args = raw_args if isinstance(raw_args, str) else (json.dumps(raw_args) if raw_args is not None else "{}")
+      call: dict[str, Any] = {
+          "id": tc.get("id") or f"call_{i}_{int(time.time() * 1000)}",
+          "type": "function",
+          "function": {"name": name, "arguments": args or "{}"},
+      }
+      if tc.get("extra_content") is not None:
+        call["extra_content"] = tc["extra_content"]
+      tool_calls.append(call)
+    reply: dict[str, Any] = {
+        "content": text,
+        "tool_calls": tool_calls,
+        "finish": choice.get("finish_reason") or "stop",
+    }
+    if msg.get("extra_content") is not None:
+      reply["extra_content"] = msg["extra_content"]
+    return reply, usage
 
   async def _once(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, deadline: float | None) -> dict[str, Any]:
     body: dict[str, Any] = {"model": MODEL, "messages": _mark_cache(messages), "stream": True}
@@ -225,13 +278,28 @@ class Model:
       timeout = max(30.0, min(timeout, deadline - time.monotonic() + 60))
     content: list[str] = []
     calls: dict[int, dict[str, Any]] = {}
+    last_idx: int | None = None
+    msg_extra: Any = None
     finish = None
     usage: dict[str, Any] = {}
     try:
       async with self.client.stream("POST", f"{BASE_URL}/chat/completions", json=body, headers=headers, timeout=timeout) as resp:
         if resp.status_code != 200:
           text = (await resp.aread()).decode("utf-8", "replace")
-          return await self._http_error(resp.status_code, text, messages, tools, deadline)
+          return await self._http_error(resp.status_code, text, resp.headers, messages, tools, deadline)
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if "application/json" in ctype:
+          raw = (await resp.aread()).decode("utf-8", "replace")
+          data = json.loads(raw)
+          if data.get("error"):
+            err = ModelError(f"response error: {json.dumps(data['error'])[:300]}")
+            err.retryable = True
+            raise err
+          reply, usage = self._parse_json_reply(data)
+          if usage:
+            p, c, cached = self.budget.add(usage)
+            await self.session.usage(MODEL or "model", p, c, cached)
+          return reply
         async for line in resp.aiter_lines():
           if not line.startswith("data:"):
             continue
@@ -250,20 +318,45 @@ class Model:
             raise err
           for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {}
+            if delta.get("extra_content") is not None:
+              msg_extra = self._merge_extra(msg_extra, delta["extra_content"])
             c = delta.get("content")
             if isinstance(c, str):
               content.append(c)
             elif isinstance(c, list):
               content += [p["text"] for p in c if isinstance(p, dict) and isinstance(p.get("text"), str)]
             for tc in delta.get("tool_calls") or []:
-              slot = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "arguments": ""})
+              f = tc.get("function") or {}
+              if "index" in tc and tc["index"] is not None:
+                idx = int(tc["index"])
+              else:
+                # Some OpenAI-compatible endpoints (e.g. Gemini) omit "index" on
+                # streamed tool_calls. Open a new slot when a new non-empty id
+                # arrives (or a new function name arrives after an already-named slot).
+                tc_id = tc.get("id") or ""
+                f_name = f.get("name") or ""
+                if last_idx is None:
+                  idx = 0
+                elif tc_id and calls[last_idx]["id"] and tc_id != calls[last_idx]["id"]:
+                  idx = max(calls) + 1
+                elif tc_id and not calls[last_idx]["id"] and calls[last_idx]["name"]:
+                  idx = max(calls) + 1
+                elif not tc_id and f_name and calls[last_idx]["name"]:
+                  idx = max(calls) + 1
+                else:
+                  idx = last_idx
+              last_idx = idx
+              slot = calls.setdefault(idx, {"id": "", "name": "", "arguments": "", "extra": None})
               if tc.get("id"):
                 slot["id"] = tc["id"]
-              f = tc.get("function") or {}
+              # Gemini (OpenAI-compatible) attaches thought_signature in extra_content;
+              # it must be sent back with the tool call on the next turn or the API returns 400.
+              if tc.get("extra_content") is not None:
+                slot["extra"] = self._merge_extra(slot["extra"], tc["extra_content"])
               if f.get("name") and not slot["name"]:
                 slot["name"] = f["name"]
               if f.get("arguments"):
-                slot["arguments"] += f["arguments"]
+                slot["arguments"] += f["arguments"] if isinstance(f["arguments"], str) else json.dumps(f["arguments"])
             if choice.get("finish_reason"):
               finish = choice["finish_reason"]
     except (httpx.TransportError, httpx.TimeoutException) as exc:
@@ -283,14 +376,41 @@ class Model:
       slot = calls[i]
       if not slot["name"]:
         continue
-      tool_calls.append({
+      call: dict[str, Any] = {
           "id": slot["id"] or f"call_{i}_{int(time.time() * 1000)}",
           "type": "function",
           "function": {"name": slot["name"], "arguments": slot["arguments"] or "{}"},
-      })
-    return {"content": "".join(content), "tool_calls": tool_calls, "finish": finish}
+      }
+      if slot.get("extra") is not None:
+        call["extra_content"] = slot["extra"]
+      tool_calls.append(call)
+    reply = {"content": "".join(content), "tool_calls": tool_calls, "finish": finish}
+    if msg_extra is not None:
+      reply["extra_content"] = msg_extra
+    return reply
 
-  async def _http_error(self, status: int, text: str, messages, tools, deadline) -> dict[str, Any]:
+  @staticmethod
+  def _parse_retry_after(headers: Any, text: str) -> float | None:
+    if headers:
+      ra = headers.get("retry-after") or headers.get("Retry-After")
+      if ra:
+        try:
+          val = float(ra)
+          if val > 0:
+            return val
+        except ValueError:
+          pass
+    m = re.search(r'retry\s+in\s+(\d+(?:\.\d+)?)s|"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', text, re.I)
+    if m:
+      try:
+        val = float(m.group(1) or m.group(2))
+        if val > 0:
+          return val
+      except ValueError:
+        pass
+    return None
+
+  async def _http_error(self, status: int, text: str, headers: Any, messages, tools, deadline) -> dict[str, Any]:
     low = text.lower()
     if status == 400 and self.use_max_completion and "max_completion_tokens" in low:
       self.use_max_completion = False
@@ -302,12 +422,19 @@ class Model:
       self.send_stream_options = False
       return await self._once(messages, tools, deadline)
     err = ModelError(f"HTTP {status}: {text[:500]}")
-    err.retryable = status in (408, 409, 425, 429) or status >= 500
+    if status == 429:
+      daily_exhausted = bool(
+          re.search(r"requestsperday|per\s*day|perday|daily.{0,24}(quota|limit)|\brpd\b", low)
+      ) and not bool(re.search(r"per\s*minute|perminute|\brpm\b|\btpm\b", low))
+      err.retryable = not daily_exhausted
+    else:
+      err.retryable = status in (408, 409, 425) or status >= 500
+    if err.retryable:
+      err.retry_after = self._parse_retry_after(headers, text)
     err.context_full = status == 400 and bool(
         re.search(r"context.?(length|window)|prompt is too long|maximum prompt|too many tokens|exceed", low)
     )
     raise err
-
 
 class MCP:
   """Minimal Streamable-HTTP MCP client tunnelled through Session.http."""
@@ -1215,6 +1342,8 @@ class Agent:
       assistant: dict[str, Any] = {"role": "assistant", "content": text}
       if calls:
         assistant["tool_calls"] = calls
+      if reply.get("extra_content") is not None:
+        assistant["extra_content"] = reply["extra_content"]
       messages.append(assistant)
       if text.strip():
         last_text = text.strip()
