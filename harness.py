@@ -134,7 +134,7 @@ Check against the task instruction and the governing documents:
 - Every hard safety/feasibility/code constraint is satisfied; flag violations precisely.
 
 Verify independently and by execution. Do not trust the worker's own checker or summary:
-1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, SYNTAX ERROR, UNIT SCALE WARNING, or IFC OVERLAP WARNING is present.
+1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, ZERO-BYTE FILE ERROR, CORRUPT FILE ERROR, SYNTAX ERROR, UNIT SCALE WARNING, or IFC OVERLAP WARNING is present.
 2. Task-provided validators / oracles: if the workspace ships a validator, verifier, or oracle client script, run it independently against the deliverable during review and confirm every check passes.
 3. Anti-self-deception: NEVER trust a self-written checker's "0 errors", "0 clashes", or "PASS" printout without reading the checker script's code to confirm no checks are hardcoded, stubbed, skipped, or returning constant zeros. Always verify physical coordinate ranges, bounding boxes, and unit consistency directly on the generated deliverable file itself.
 4. Script deliverables: run each script exactly as the task's CLI contract specifies (same arguments, working directory and inputs), then open and inspect the artifact it generates.
@@ -797,9 +797,19 @@ def scan_file(label, name, data):
             text = data.decode("utf-8", "replace")
             _scan_fenced_blocks(label, text)
         elif low.endswith(".xlsx"):
+            if not data:
+                issues.append("ZERO-BYTE FILE ERROR: %s is 0 bytes" % label)
+                return
+            if not zipfile.is_zipfile(io.BytesIO(data)):
+                issues.append("CORRUPT FILE ERROR: %s is not a valid .xlsx (zip) archive" % label)
+                return
             try:
                 import openpyxl
-                wb = openpyxl.load_workbook(io.BytesIO(data), data_only=False)
+                try:
+                    wb = openpyxl.load_workbook(io.BytesIO(data), data_only=False)
+                except Exception as xe:
+                    issues.append("CORRUPT FILE ERROR: %s failed to open with openpyxl: %s: %s" % (label, type(xe).__name__, str(xe)[:140]))
+                    return
                 formula_cells = 0
                 numeric_cells = 0
                 for ws in wb.worksheets:
@@ -815,10 +825,17 @@ def scan_file(label, name, data):
                 if len(wb.worksheets) >= 2 and numeric_cells >= 15 and formula_cells == 0:
                     issues.append("SPREADSHEET WARNING: %s has 0 Excel formulas across %d numeric cells — verify whether live formulas are required" % (label, numeric_cells))
             except ImportError:
-                z = zipfile.ZipFile(io.BytesIO(data))
-                blob = " ".join(z.read(n).decode("utf-8", "replace") for n in z.namelist() if n.endswith(".xml"))
-                for m in re.finditer(r">\s*(TBD|TODO|NaN|XXX+)\s*<", blob, re.I):
-                    issues.append("%s: placeholder %r" % (label, m.group(1)))
+                try:
+                    z = zipfile.ZipFile(io.BytesIO(data))
+                    bad_x = z.testzip()
+                    if bad_x is not None:
+                        issues.append("CORRUPT FILE ERROR: %s has corrupt xlsx entry %s" % (label, bad_x))
+                        return
+                    blob = " ".join(z.read(n).decode("utf-8", "replace") for n in z.namelist() if n.endswith(".xml"))
+                    for m in re.finditer(r">\s*(TBD|TODO|NaN|XXX+)\s*<", blob, re.I):
+                        issues.append("%s: placeholder %r" % (label, m.group(1)))
+                except Exception as ze:
+                    issues.append("CORRUPT FILE ERROR: %s cannot be read as xlsx: %s" % (label, str(ze)[:140]))
     except Exception as e:
         issues.append("%s: hygiene scan error %s: %s" % (label, type(e).__name__, e))
 
@@ -845,13 +862,26 @@ for p in paths:
     if not os.path.isfile(p):
         continue
     checked.append(p)
+    try:
+        fsize = os.path.getsize(p)
+    except OSError:
+        fsize = -1
+    if fsize == 0:
+        issues.append("ZERO-BYTE FILE ERROR: %s is 0 bytes" % p)
+        continue
     low = p.lower()
     if low.endswith(".zip"):
         try:
             z = zipfile.ZipFile(p)
+            bad_member = z.testzip()
+            if bad_member is not None:
+                issues.append("CORRUPT FILE ERROR: %s: zip CRC failure on member %s" % (p, bad_member))
             zm = os.path.getmtime(p)
             for zi in z.infolist():
                 if zi.is_dir():
+                    continue
+                if zi.file_size == 0:
+                    issues.append("ZERO-BYTE FILE ERROR: %s!%s is 0 bytes" % (p, zi.filename))
                     continue
                 data = z.read(zi)
                 scan_file(p + "!" + zi.filename, zi.filename, data)
@@ -865,7 +895,7 @@ for p in paths:
                     except OSError:
                         pass
         except Exception as e:
-            issues.append("%s: cannot inspect zip: %s" % (p, e))
+            issues.append("CORRUPT FILE ERROR: %s: cannot inspect zip: %s" % (p, e))
     else:
         try:
             scan_file(p, p, open(p, "rb").read())
@@ -2050,7 +2080,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       verdict = f"REVIEW_ERROR: {review_err}"
     first = verdict.strip().splitlines()[0].strip("*_ .#").upper() if verdict.strip() else ""
     missing = "MISSING:" in status or "no deliverable files found" in status or not delivered
-    det_error = any(tok in status for tok in ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "CORRUPT ", "py_compile: FAIL"))
+    det_error = any(tok in status for tok in ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "CORRUPT ", "py_compile: FAIL"))
     await session.log(f"review {rounds}: {verdict[:1200]}")
     if review_err:
       if not missing and not det_error:
