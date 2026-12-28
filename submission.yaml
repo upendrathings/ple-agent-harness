@@ -6,7 +6,7 @@
 #  openai-compatible/<model>  with  model_base_url: https://...  and pass the
 # key via --env-file (see docs/models.md in google-research/ple). The harness
 # reads MODEL_NAME/MODEL_BASE_URL/MODEL_API_KEY either way, so no code changes.
-name: ple-plan-verify-v2
+name: ple-plan-verify-v3
 model_api: google-cloud/gemini-4-neon
 install: >-
   uv venv --python 3.12 /opt/harness/venv

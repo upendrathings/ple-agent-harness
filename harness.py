@@ -2,6 +2,11 @@
 
 Flow for each task:
 
+v3 adds: deterministic structured-file & physical-unit verification
+(STEP/IFC reference & unit-scale checks + ifcopenshell validation),
+automatic recon discovery of task-provided validator/oracle scripts,
+and anti-self-deception independent review with deterministic error gating.
+
 v2 adds: a recon baseline of deliverable-candidate hashes with stub
 detection, code-enforced early-delivery directives, independent
 execution-based review, MCP-first guidance for world apps, and compaction
@@ -98,6 +103,7 @@ Operating rules:
 - Deliver early. Write a complete first version of every deliverable as soon as you understand the task (roughly within the first quarter of your effort), then improve it in place. A run that ends with no deliverable scores zero; an imperfect early deliverable earns partial credit. A shipped stub, placeholder or unchanged template does not count as a deliverable.
 - Do the engineering with code, not mental arithmetic. Write Python (numpy, scipy, sympy, pandas are usually available) for every calculation, and print intermediate values with units. Re-derive critical numbers a second way when feasible.
 - Hard constraints first. Safety, code and feasibility constraints are gates: on constraint/objective tasks any failed hard constraint caps the score (s = 0.4*p + 0.6*G*O'). Satisfy every hard constraint with margin before optimising cost or other objectives. Build your own checker script that evaluates each constraint from the governing documents and run it on your deliverable.
+- Task-provided validators and oracles: if the workspace ships a validator, verifier, or oracle client script, you MUST inspect and run it against your final deliverable and resolve every failure it reports before finishing.
 - Watch for superseded or cancelled documents, addenda, revisions and documents written for a different project or structure; identify the governing revision explicitly.
 - Respect deliverable contracts exactly (required file names inside zips, IFC entity classes, PredefinedType and ObjectType values, property-set names, spreadsheet sheet names, document headings). Search the project files and task statement for the contract before guessing; if a contract detail is genuinely missing, follow the closest stated example and standard practice.
 - Applications: when MCP application tools are listed, use them (mcp_call) rather than raw REST/HTTP calls to the same apps, especially if a REST call returns 401, 403 or Unauthenticated. Look for app credentials in project docs only if the MCP tools cannot do the action. Required app side effects are graded too.
@@ -111,7 +117,7 @@ Your plan (plain text, under ~900 words) must state:
 1. Deliverables: every required output file with its exact path, format, template and naming, and any side effects required in applications (case tracking, email, document store).
 2. Governing sources: which documents govern, and which are superseded, cancelled or irrelevant.
 3. Requirements and hard constraints: the explicit acceptance criteria, safety/code limits, and gates that zero the score.
-4. Method: the calculation or review procedure, tools/libraries to use, and how to check the result deterministically (a checker script).
+4. Method: the calculation or review procedure, tools/libraries to use, and how to check the result deterministically (including any task-provided validator, verifier, or oracle script discovered in the workspace, plus your own checker script).
 5. Risks: likely failure modes for this task and how to avoid them.
 6. Early-delivery target: what a complete first version contains."""
 
@@ -123,10 +129,13 @@ Check against the task instruction and the governing documents:
 - Every hard safety/feasibility/code constraint is satisfied; flag violations precisely.
 
 Verify independently and by execution. Do not trust the worker's own checker or summary:
-1. Script deliverables: run each script exactly as the task's CLI contract specifies (same arguments, working directory and inputs), then open and inspect the artifact it generates.
-2. Write your OWN verification script under /tmp, derived directly from the task's written constraints and from any contract, worked-example or template documents (e.g. under docs/ or templates/). Use it to test geometry/clash/schema rules (e.g. intersections over all relevant element pairs, including background elements), formula and numeric validity, and exact contract diffs against the example or template where applicable.
-3. Package hygiene: scan CSV/JSON/XLSX deliverables for placeholder strings (TBD, TODO, NaN, XXX, and N/A in numeric columns). If a constraint register is required, confirm it covers every hard governing requirement and cites no superseded document. If a zip archive is a deliverable, confirm it was rebuilt after the final edit and is not older than the loose files it packages.
-4. If task application (MCP) tools are available: read the applications back and confirm every required side effect actually happened (e.g. filed documents, updated cases or work packages, logged records), and confirm each named deliverable file exists at the exact requested path and opens cleanly.
+1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error or UNIT SCALE WARNING is present.
+2. Task-provided validators / oracles: if the workspace ships a validator, verifier, or oracle client script, run it independently against the deliverable during review and confirm every check passes.
+3. Anti-self-deception: NEVER trust a self-written checker's "0 errors", "0 clashes", or "PASS" printout without reading the checker script's code to confirm no checks are hardcoded, stubbed, skipped, or returning constant zeros. Always verify physical coordinate ranges, bounding boxes, and unit consistency directly on the generated deliverable file itself.
+4. Script deliverables: run each script exactly as the task's CLI contract specifies (same arguments, working directory and inputs), then open and inspect the artifact it generates.
+5. Write your OWN verification script under /tmp, derived directly from the task's written constraints and from any contract, worked-example or template documents (e.g. under docs/ or templates/). Use it to test geometry/clash/schema rules (e.g. intersections over all relevant element pairs, including background elements), formula and numeric validity, and exact contract diffs against the example or template where applicable.
+6. Package hygiene: scan CSV/JSON/XLSX deliverables for placeholder strings (TBD, TODO, NaN, XXX, and N/A in numeric columns). If a constraint register is required, confirm it covers every hard governing requirement and cites no superseded document. If a zip archive is a deliverable, confirm it was rebuilt after the final edit and is not older than the loose files it packages.
+7. If task application (MCP) tools are available: read the applications back and confirm every required side effect actually happened (e.g. filed documents, updated cases or work packages, logged records), and confirm each named deliverable file exists at the exact requested path and opens cleanly.
 
 Reply with exactly PASS on the first line if the deliverables are ready to issue. Otherwise reply with a numbered list of concrete, fixable gaps, most important first (at most 12), each naming the file and what is wrong. Do not list stylistic preferences."""
 
@@ -852,11 +861,36 @@ def real_deliveries(baseline: dict[str, dict[str, Any]], current: dict[str, dict
   return out
 
 
+VALIDATOR_NAME_RE = re.compile(r"(oracle|validat|check|verify|verif|grader|lint)", re.I)
+VALIDATOR_SKIP_PARTS = frozenset({".git", "__pycache__", "node_modules", ".cache", "site-packages", ".venv", "venv", ".tox", "dist-packages"})
+
+
+def discover_validators(index_text: str) -> list[str]:
+  """Find shipped validator/verifier/oracle scripts from the recon file index."""
+  found: list[str] = []
+  for line in index_text.splitlines():
+    m = re.match(r"^\s*\d+\s+(\S.*)$", line)
+    if not m:
+      continue
+    path = m.group(1).strip()
+    parts = path.split("/")
+    if any(p in VALIDATOR_SKIP_PARTS for p in parts):
+      continue
+    base = parts[-1]
+    low = base.lower()
+    if not low.endswith((".py", ".sh", ".bash")):
+      continue
+    if VALIDATOR_NAME_RE.search(base) and path not in found:
+      found.append(path)
+  return found[:20]
+
+
 class Recon:
   def __init__(self) -> None:
     self.index = ""
     self.tools = ""
     self.hints: list[str] = []
+    self.validators: list[str] = []
     self.mcp: dict[str, MCP] = {}
     self.mcp_catalog = ""
     self.baseline: dict[str, dict[str, Any]] = {}
@@ -873,6 +907,7 @@ async def recon(session: Session) -> Recon:
   res = await session.exec("python3 -c " + shlex.quote(TOOLS_SCRIPT) + " 2>&1", timeout_sec=120)
   r.tools = clip(str(res.get("output") or ""), 3_000)
   r.hints = deliverable_hints(session.instruction)
+  r.validators = discover_validators(r.index)
   r.baseline = await snapshot(session, r.hints)
   r.baseline_summary = baseline_summary(r.baseline)
   catalog = []
@@ -899,7 +934,7 @@ async def recon(session: Session) -> Recon:
       lines.append(f"- {t['name']}({args}): {desc}")
     catalog.append("\n".join(lines))
   r.mcp_catalog = clip("\n\n".join(catalog), 40_000)
-  await session.log(f"recon: index {len(r.index)} chars, mcp {list(r.mcp)}, deliverable hints {r.hints}; baseline files {len(r.baseline)}")
+  await session.log(f"recon: index {len(r.index)} chars, mcp {list(r.mcp)}, deliverable hints {r.hints}, validators {r.validators}; baseline files {len(r.baseline)}")
   return r
 
 
@@ -920,16 +955,279 @@ READ_ONLY_TOOLS = [SHELL, READ, IMAGE, STATUS]
 
 
 STATUS_SCRIPT = r'''
-import os, sys, zipfile, subprocess, json
+import os, sys, zipfile, subprocess, json, re
 hints = json.loads(sys.argv[1])
 roots = [os.path.realpath(r) for r in sys.argv[2:] if os.path.isdir(r)]
 seen = []
+
+def _split_step_args(s):
+    args, cur, depth, in_str = [], [], 0, False
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if in_str:
+            cur.append(ch)
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    cur.append("'")
+                    i += 2
+                    continue
+                in_str = False
+        else:
+            if ch == "'":
+                in_str = True
+                cur.append(ch)
+            elif ch == "(":
+                depth += 1
+                cur.append(ch)
+            elif ch == ")":
+                depth = max(0, depth - 1)
+                cur.append(ch)
+            elif ch == "," and depth == 0:
+                args.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+        i += 1
+    if cur or args:
+        args.append("".join(cur).strip())
+    return args
+
+def _strip_step_strings(s):
+    out, in_str, i, n = [], False, 0, len(s)
+    while i < n:
+        ch = s[i]
+        if in_str:
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_str = False
+        else:
+            if ch == "'":
+                in_str = True
+            else:
+                out.append(ch)
+        i += 1
+    return "".join(out)
+
+def _split_step_stmts(data_body):
+    stmts, cur, in_str = [], [], False
+    i, n = 0, len(data_body)
+    while i < n:
+        ch = data_body[i]
+        if in_str:
+            cur.append(ch)
+            if ch == "'":
+                if i + 1 < n and data_body[i + 1] == "'":
+                    cur.append("'")
+                    i += 2
+                    continue
+                in_str = False
+        else:
+            if ch == "'":
+                in_str = True
+                cur.append(ch)
+            elif ch == ";":
+                stmt = "".join(cur).strip()
+                if stmt:
+                    stmts.append(stmt)
+                cur = []
+            else:
+                cur.append(ch)
+        i += 1
+    return stmts
+
+def _median(vals):
+    s = sorted(vals)
+    m = len(s)
+    return s[m // 2] if m % 2 else 0.5 * (s[m // 2 - 1] + s[m // 2])
+
+def _parse_float(tok):
+    try:
+        return float(tok)
+    except Exception:
+        return None
+
+def _check_ifc(p, size):
+    diags = []
+    header_ok = b"ISO-10303-21" in open(p, "rb").read(200)
+    summary = "ifc header: " + ("ok" if header_ok else "BAD")
+    if not header_ok:
+        diags.append("IFC STEP ERROR: missing ISO-10303-21 header in " + p)
+        return summary, diags
+    if size <= 30_000_000:
+        text = open(p, "r", errors="replace").read()
+        m_data = re.search(r"\bDATA\s*;(.*?)\bENDSEC\s*;", text, re.S | re.I)
+        if not m_data:
+            diags.append("IFC STEP ERROR: missing DATA; ... ENDSEC; section in " + p)
+        else:
+            stmts = _split_step_stmts(m_data.group(1))
+            ent_re = re.compile(r"^#(\d+)\s*=\s*([A-Za-z0-9_]+)\s*\((.*)\)\s*$", re.S)
+            entities = {}
+            for st in stmts:
+                m = ent_re.match(st)
+                if m:
+                    entities[m.group(1)] = (m.group(2).upper(), m.group(3))
+            defined_ids = set(entities.keys())
+            bare_errs = []
+            dangling = []
+            ref_list_pos = {
+                "IFCSHAPEREPRESENTATION": (3,),
+                "IFCPRODUCTDEFINITIONSHAPE": (2,),
+                "IFCPOLYLOOP": (0,),
+                "IFCPOLYLINE": (0,),
+            }
+            single_ref_pos = {
+                "IFCSHAPEREPRESENTATION": (0,),
+                "IFCLOCALPLACEMENT": (0, 1),
+                "IFCAXIS2PLACEMENT3D": (0, 1, 2),
+                "IFCAXIS2PLACEMENT2D": (0, 1),
+                "IFCEXTRUDEDAREASOLID": (0, 1, 2),
+            }
+            unit = None
+            has_building = False
+            points3d = {}
+            axis3d_loc = {}
+            local_placements = []
+            elem_dims = []
+            for eid, (etype, args_str) in entities.items():
+                if etype in ("IFCBUILDING", "IFCBUILDINGSTOREY"):
+                    has_building = True
+                args = _split_step_args(args_str)
+                # Bare integer checks in entity-reference list positions
+                if etype in ref_list_pos:
+                    for idx in ref_list_pos[etype]:
+                        if idx < len(args) and args[idx].startswith("(") and args[idx].endswith(")"):
+                            for item in _split_step_args(args[idx][1:-1]):
+                                if re.match(r"^\d+$", item):
+                                    bare_errs.append("#%s %s arg[%d]=(%s) instead of (#%s)" % (eid, etype, idx, item, item))
+                if etype.startswith("IFCREL"):
+                    for idx, a in enumerate(args):
+                        if a.startswith("(") and a.endswith(")"):
+                            for item in _split_step_args(a[1:-1]):
+                                if re.match(r"^\d+$", item):
+                                    bare_errs.append("#%s %s arg[%d]=(%s) instead of (#%s)" % (eid, etype, idx, item, item))
+                if etype in single_ref_pos:
+                    for idx in single_ref_pos[etype]:
+                        if idx < len(args) and re.match(r"^\d+$", args[idx]):
+                            bare_errs.append("#%s %s arg[%d]=%s instead of #%s" % (eid, etype, idx, args[idx], args[idx]))
+                # Dangling #id references
+                for ref in re.findall(r"#(\d+)", _strip_step_strings(args_str)):
+                    if ref not in defined_ids:
+                        dangling.append("#%s referenced by #%s=%s" % (ref, eid, etype))
+                # Unit & geometry extraction
+                if etype == "IFCSIUNIT" and len(args) >= 4 and args[1].upper() == ".LENGTHUNIT." and args[3].upper() == ".METRE.":
+                    pref = args[2].upper()
+                    if pref == ".MILLI.":
+                        unit = "mm"
+                    elif pref == ".CENTI.":
+                        unit = "cm"
+                    elif pref == "$":
+                        unit = "m"
+                elif etype == "IFCCARTESIANPOINT" and len(args) >= 1 and args[0].startswith("(") and args[0].endswith(")"):
+                    coords = [_parse_float(c) for c in _split_step_args(args[0][1:-1])]
+                    if len(coords) >= 3 and all(c is not None for c in coords[:3]):
+                        points3d[eid] = (coords[0], coords[1], coords[2])
+                elif etype == "IFCAXIS2PLACEMENT3D" and len(args) >= 1 and args[0].startswith("#"):
+                    axis3d_loc[eid] = args[0][1:]
+                elif etype == "IFCLOCALPLACEMENT" and len(args) >= 2 and args[1].startswith("#"):
+                    local_placements.append(args[1][1:])
+                elif etype == "IFCRECTANGLEPROFILEDEF" and len(args) >= 5:
+                    for tok in args[-2:]:
+                        v = _parse_float(tok)
+                        if v is not None and v > 0:
+                            elem_dims.append(v)
+                elif etype == "IFCCIRCLEPROFILEDEF" and len(args) >= 4:
+                    v = _parse_float(args[-1])
+                    if v is not None and v > 0:
+                        elem_dims.append(2.0 * v)
+                elif etype == "IFCEXTRUDEDAREASOLID" and len(args) >= 4:
+                    v = _parse_float(args[3])
+                    if v is not None and v > 0:
+                        elem_dims.append(v)
+                elif etype == "IFCBOUNDINGBOX" and len(args) >= 4:
+                    for tok in args[1:4]:
+                        v = _parse_float(tok)
+                        if v is not None and v > 0:
+                            elem_dims.append(v)
+            summary += "  step_entities=%d" % len(entities)
+            if unit:
+                summary += "  length_unit=%s" % unit
+            if bare_errs:
+                diags.append("IFC STEP ERROR: %d bare integer(s) instead of #id reference(s) (e.g. %s)" % (len(bare_errs), "; ".join(bare_errs[:5])))
+            if dangling:
+                diags.append("IFC STEP ERROR: %d dangling #id reference(s) (e.g. %s)" % (len(dangling), "; ".join(dangling[:5])))
+            placement_mags = []
+            for ax_id in local_placements:
+                pt_id = axis3d_loc.get(ax_id)
+                if pt_id and pt_id in points3d:
+                    x, y, z = points3d[pt_id]
+                    mag = max(abs(x), abs(y), abs(z))
+                    if mag > 1e-9:
+                        placement_mags.append(mag)
+            if unit == "mm" and placement_mags and elem_dims:
+                p_med, p_max = _median(placement_mags), max(placement_mags)
+                d_med, d_max = _median(elem_dims), max(elem_dims)
+                if (d_max > 500 or d_med > 200) and p_med < 50 and p_max < 200 and (d_max / max(p_med, 1e-6) > 20 or d_med / max(p_med, 1e-6) > 20):
+                    diags.append(
+                        "UNIT SCALE WARNING: declared unit is mm, element sizes are ~%.1f..%.1f (looks like mm) "
+                        "but placement coordinates are ~%.2f..%.2f (looks like meters — >20x scale mismatch!)"
+                        % (d_med, d_max, p_med, p_max)
+                    )
+                elif has_building and p_max < 200 and d_max < 100:
+                    diags.append(
+                        "UNIT SCALE WARNING: declared unit is mm for a building model, but all placement coordinates "
+                        "(max %.2f) and element dimensions (max %.2f) look like meters!"
+                        % (p_max, d_max)
+                    )
+            elif unit == "m" and placement_mags and elem_dims:
+                p_med, p_max = _median(placement_mags), max(placement_mags)
+                d_med, d_max = _median(elem_dims), max(elem_dims)
+                if (d_max > 500 or d_med > 200) and p_med < 50 and p_max < 200 and (d_max / max(p_med, 1e-6) > 20):
+                    diags.append(
+                        "UNIT SCALE WARNING: declared unit is m, placement coordinates are ~%.2f..%.2f (looks like m) "
+                        "but element sizes are ~%.1f..%.1f (looks like mm — >20x scale mismatch!)"
+                        % (p_med, p_max, d_med, d_max)
+                    )
+                elif p_max > 5000 and p_med > 500 and d_max < 50 and (p_med / max(d_med, 1e-6) > 20):
+                    diags.append(
+                        "UNIT SCALE WARNING: declared unit is m, element sizes are ~%.2f..%.2f (looks like m) "
+                        "but placement coordinates are ~%.1f..%.1f (looks like mm — >20x scale mismatch!)"
+                        % (d_med, d_max, p_med, p_max)
+                    )
+    try:
+        import ifcopenshell
+        try:
+            m = ifcopenshell.open(p)
+            n_ent = len(list(m))
+            n_prod = len(m.by_type("IfcProduct"))
+            summary += "  ifcopenshell: schema=%s entities=%d products=%d" % (m.schema, n_ent, n_prod)
+            try:
+                import ifcopenshell.validate as _iv
+                logger = _iv.json_logger()
+                _iv.validate(m, logger)
+                stmts = getattr(logger, "statements", None) or []
+                if stmts:
+                    sample = [str(s.get("message") if isinstance(s, dict) else s)[:160] for s in stmts[:5]]
+                    diags.append("IFC VALIDATE ERROR: %d schema error(s): %s" % (len(stmts), " | ".join(sample)))
+                else:
+                    summary += " validate=ok"
+            except Exception as ve:
+                summary += " validate_skip=%s" % type(ve).__name__
+        except Exception as oe:
+            diags.append("IFC OPEN ERROR: %s: %s" % (type(oe).__name__, oe))
+    except ImportError:
+        pass
+    return summary, diags
+
 def show(p):
     if p in seen or not os.path.exists(p):
         return
     seen.append(p)
     st = os.stat(p)
     info = "%s  %d bytes" % (p, st.st_size)
+    extra_lines = []
     low = p.lower()
     try:
         if low.endswith((".zip", ".docx", ".xlsx", ".pptx")):
@@ -944,12 +1242,16 @@ def show(p):
         elif low.endswith(".pdf"):
             info += "  pdf header: " + ("ok" if open(p, "rb").read(5) == b"%PDF-" else "BAD")
         elif low.endswith(".ifc"):
-            info += "  ifc header: " + ("ok" if b"ISO-10303-21" in open(p, "rb").read(100) else "BAD")
+            ifc_sum, ifc_diags = _check_ifc(p, st.st_size)
+            info += "  " + ifc_sum
+            extra_lines.extend(ifc_diags)
     except Exception as e:
         info += "  check error: %s: %s" % (type(e).__name__, e)
     if st.st_size == 0:
         info += "  EMPTY"
     print(info)
+    for dl in extra_lines:
+        print("  " + dl)
 for h in hints:
     cands = [h] if h.startswith("/") else [os.path.join(r, h) for r in roots] + [os.path.join(r, "output", h) for r in roots]
     hit = False
@@ -1060,7 +1362,7 @@ class Tools:
       if name == "deliverable_status":
         base = await deliverable_status(self.s, self.rc)
         report, _ = await delivery_report(self.s, self.rc)
-        return base + "\\n" + report
+        return base + "\n" + report
       for client in self.rc.mcp.values():
         if any(t.get("name") == name for t in client.tools):
           return clip(await client.call(name, args), TOOL_RESULT_CHARS)
@@ -1189,7 +1491,7 @@ HTTP_CALL_RE = re.compile(r"\b(curl|wget|httpie|https?://|requests\.|urllib|http
 
 
 KEEP_LINE_RE = re.compile(
-    r"deliver|output|submission|/filesystem/|baseline|sha256|stub|constraint|shall|must|required|governing|supersed|MISSING|HYGIENE|hard ",
+    r"deliver|output|submission|/filesystem/|baseline|sha256|stub|constraint|shall|must|required|governing|supersed|MISSING|HYGIENE|IFC STEP ERROR|IFC OPEN ERROR|IFC VALIDATE ERROR|UNIT SCALE WARNING|oracle|validat|hard ",
     re.I,
 )
 PATH_LINE_RE = re.compile(r"(^|\s)/?[\w.\-]+(/[\w.\-]+)+|\b[\w\-]+\.(zip|docx|xlsx|pptx|pdf|md|txt|csv|json|py|ifc|dxf|eml)\b", re.I)
@@ -1399,6 +1701,12 @@ def context_block(session: Session, rc: Recon) -> str:
   ]
   if rc.hints:
     parts.append("## File names in the instruction that look like deliverables (verify against the instruction)\n" + "\n".join(rc.hints))
+  if rc.validators:
+    parts.append(
+        "## Task-provided validator / verifier / oracle scripts discovered in the workspace\n"
+        + "\n".join(f"- {v}" for v in rc.validators)
+        + "\nMANDATORY: If the workspace ships a validator, verifier, or oracle client, you MUST inspect and run it against your final deliverable and resolve every failure it reports before finishing."
+    )
   if rc.baseline_summary:
     parts.append("## Baseline of existing candidate deliverable files at start (sha256 prefix, size, path)\n" + rc.baseline_summary)
   if rc.mcp_catalog:
@@ -1493,8 +1801,9 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     verdict = await agent.run(review, True, review_until, f"review{rounds}")
     first = verdict.strip().splitlines()[0].strip("*_ .#").upper() if verdict.strip() else ""
     missing = "MISSING:" in status or "no deliverable files found" in status or not delivered
+    det_error = any(tok in status for tok in ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "CORRUPT ", "py_compile: FAIL"))
     await session.log(f"review {rounds}: {verdict[:1200]}")
-    if not verdict.strip() or (first == "PASS" and not missing):
+    if not verdict.strip() or (first == "PASS" and not missing and not det_error):
       break
     left = session.time_left()
     if left is not None and left < 180:
@@ -1503,6 +1812,8 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     note = f"An independent reviewer checked your deliverables and found these gaps:\n{verdict}\n\n"
     if missing:
       note += "Some required deliverables appear to be missing or are still unchanged shipped stubs/placeholders. Write every required deliverable to its exact path now.\n\n"
+    if det_error:
+      note += "Deterministic deliverable checks flagged one or more errors or unit-scale warnings in the status below. You MUST fix every deterministic error and warning before finishing.\n\n"
     work.append({"role": "user", "content": note + f"Deterministic deliverable status:\n{status}\n\nFix every gap, re-run your checks, and make sure each deliverable is written to its required path. Then reply with your updated summary."})
     summary = await agent.run(work, False, fix_until, f"fix{rounds}", final=True, watch=watch) or summary
     status = await deliverable_status(session, rc)
