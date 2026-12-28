@@ -70,6 +70,10 @@ MAX_OUTPUT_TOKENS = _env_int("PLE_MAX_OUTPUT_TOKENS", 32000)
 CONTEXT_CHARS = _env_int("PLE_CONTEXT_CHARS", 600_000)
 TOOL_RESULT_CHARS = _env_int("PLE_TOOL_RESULT_CHARS", 16_000)
 MAX_STEPS = _env_int("PLE_MAX_STEPS", 400)
+PLAN_MAX_STEPS = _env_int("PLE_PLAN_MAX_STEPS", 15)
+WORK_MAX_STEPS = _env_int("PLE_WORK_MAX_STEPS", 75)
+REVIEW_MAX_STEPS = _env_int("PLE_REVIEW_MAX_STEPS", 20)
+FIX_MAX_STEPS = _env_int("PLE_FIX_MAX_STEPS", 30)
 MAX_FIX_ROUNDS = _env_int("PLE_MAX_FIX_ROUNDS", 2)
 PLAN_SHARE = _env_float("PLE_PLAN_SHARE", 0.08)
 RESERVE_SHARE = _env_float("PLE_RESERVE_SHARE", 0.22)
@@ -107,6 +111,7 @@ Operating rules:
 - Watch for superseded or cancelled documents, addenda, revisions and documents written for a different project or structure; identify the governing revision explicitly.
 - Respect deliverable contracts exactly (required file names inside zips, IFC entity classes, PredefinedType and ObjectType values, property-set names, spreadsheet sheet names, document headings). Search the project files and task statement for the contract before guessing; if a contract detail is genuinely missing, follow the closest stated example and standard practice.
 - Applications: when MCP application tools are listed, use them (mcp_call) rather than raw REST/HTTP calls to the same apps, especially if a REST call returns 401, 403 or Unauthenticated. Look for app credentials in project docs only if the MCP tools cannot do the action. Required app side effects are graded too.
+- Work efficiently in batches: read related files together, make cohesive multi-part edits in one write/script instead of 1-line micro-edits, run one comprehensive build-and-verify script per iteration, and avoid re-reading unchanged files.
 - Keep tool output small: filter with grep/head, extract text from PDFs with pdftotext -layout, and avoid dumping whole manuals.
 - Never modify or delete project input files. Stop background processes you started before finishing.
 - When finished, reply with a concise final summary: each deliverable path, what it contains, key results and assumptions, and the checks you ran and their outcomes. The graders read this summary."""
@@ -129,13 +134,15 @@ Check against the task instruction and the governing documents:
 - Every hard safety/feasibility/code constraint is satisfied; flag violations precisely.
 
 Verify independently and by execution. Do not trust the worker's own checker or summary:
-1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error or UNIT SCALE WARNING is present.
+1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, UNIT SCALE WARNING, or IFC OVERLAP WARNING is present.
 2. Task-provided validators / oracles: if the workspace ships a validator, verifier, or oracle client script, run it independently against the deliverable during review and confirm every check passes.
 3. Anti-self-deception: NEVER trust a self-written checker's "0 errors", "0 clashes", or "PASS" printout without reading the checker script's code to confirm no checks are hardcoded, stubbed, skipped, or returning constant zeros. Always verify physical coordinate ranges, bounding boxes, and unit consistency directly on the generated deliverable file itself.
 4. Script deliverables: run each script exactly as the task's CLI contract specifies (same arguments, working directory and inputs), then open and inspect the artifact it generates.
 5. Write your OWN verification script under /tmp, derived directly from the task's written constraints and from any contract, worked-example or template documents (e.g. under docs/ or templates/). Use it to test geometry/clash/schema rules (e.g. intersections over all relevant element pairs, including background elements), formula and numeric validity, and exact contract diffs against the example or template where applicable.
 6. Package hygiene: scan CSV/JSON/XLSX deliverables for placeholder strings (TBD, TODO, NaN, XXX, and N/A in numeric columns). If a constraint register is required, confirm it covers every hard governing requirement and cites no superseded document. If a zip archive is a deliverable, confirm it was rebuilt after the final edit and is not older than the loose files it packages.
 7. If task application (MCP) tools are available: read the applications back and confirm every required side effect actually happened (e.g. filed documents, updated cases or work packages, logged records), and confirm each named deliverable file exists at the exact requested path and opens cleanly.
+
+Be efficient: combine your checks into one comprehensive verification script under /tmp rather than many tiny shell probes, and finish as soon as you have verified all deliverables.
 
 Reply with exactly PASS on the first line if the deliverables are ready to issue. Otherwise reply with a numbered list of concrete, fixable gaps, most important first (at most 12), each naming the file and what is wrong. Do not list stylistic preferences."""
 
@@ -1169,11 +1176,17 @@ def _check_ifc(p, size):
             if unit == "mm" and placement_mags and elem_dims:
                 p_med, p_max = _median(placement_mags), max(placement_mags)
                 d_med, d_max = _median(elem_dims), max(elem_dims)
-                if (d_max > 500 or d_med > 200) and p_med < 50 and p_max < 200 and (d_max / max(p_med, 1e-6) > 20 or d_med / max(p_med, 1e-6) > 20):
+                if (d_max > 400 or d_med > 150) and p_med < 80 and p_max < 250 and (d_max / max(p_med, 1e-6) > 15 or d_med / max(p_med, 1e-6) > 15):
                     diags.append(
                         "UNIT SCALE WARNING: declared unit is mm, element sizes are ~%.1f..%.1f (looks like mm) "
-                        "but placement coordinates are ~%.2f..%.2f (looks like meters — >20x scale mismatch!)"
+                        "but placement coordinates are ~%.2f..%.2f (looks like meters — >15x scale mismatch!)"
                         % (d_med, d_max, p_med, p_max)
+                    )
+                elif p_max > 5000 and p_med > 500 and d_max < 50 and (p_med / max(d_med, 1e-6) > 20):
+                    diags.append(
+                        "UNIT SCALE WARNING: declared unit is mm, placement coordinates are ~%.1f..%.1f (looks like mm) "
+                        "but element sizes are ~%.2f..%.2f (looks like meters — >20x scale mismatch!)"
+                        % (p_med, p_max, d_med, d_max)
                     )
                 elif has_building and p_max < 200 and d_max < 100:
                     diags.append(
@@ -1184,10 +1197,10 @@ def _check_ifc(p, size):
             elif unit == "m" and placement_mags and elem_dims:
                 p_med, p_max = _median(placement_mags), max(placement_mags)
                 d_med, d_max = _median(elem_dims), max(elem_dims)
-                if (d_max > 500 or d_med > 200) and p_med < 50 and p_max < 200 and (d_max / max(p_med, 1e-6) > 20):
+                if (d_max > 400 or d_med > 150) and p_med < 80 and p_max < 250 and (d_max / max(p_med, 1e-6) > 15):
                     diags.append(
                         "UNIT SCALE WARNING: declared unit is m, placement coordinates are ~%.2f..%.2f (looks like m) "
-                        "but element sizes are ~%.1f..%.1f (looks like mm — >20x scale mismatch!)"
+                        "but element sizes are ~%.1f..%.1f (looks like mm — >15x scale mismatch!)"
                         % (p_med, p_max, d_med, d_max)
                     )
                 elif p_max > 5000 and p_med > 500 and d_max < 50 and (p_med / max(d_med, 1e-6) > 20):
@@ -1195,6 +1208,162 @@ def _check_ifc(p, size):
                         "UNIT SCALE WARNING: declared unit is m, element sizes are ~%.2f..%.2f (looks like m) "
                         "but placement coordinates are ~%.1f..%.1f (looks like mm — >20x scale mismatch!)"
                         % (d_med, d_max, p_med, p_max)
+                    )
+            # General-purpose IfcBuilding 2D/3D AABB overlap check
+            def _ent_args(eid_ref):
+                if not eid_ref or not eid_ref.startswith("#"):
+                    return None, []
+                rec = entities.get(eid_ref[1:])
+                if not rec:
+                    return None, []
+                return rec[0], _split_step_args(rec[1])
+
+            def _parse_tuple_floats(tok):
+                if not tok or not (tok.startswith("(") and tok.endswith(")")):
+                    return None
+                vals = [_parse_float(c) for c in _split_step_args(tok[1:-1])]
+                return vals if vals and all(v is not None for v in vals) else None
+
+            def _axis2_xy(ax_ref):
+                at, aa = _ent_args(ax_ref)
+                ox, oy, oz, ux, uy = 0.0, 0.0, 0.0, 1.0, 0.0
+                if at in ("IFCAXIS2PLACEMENT3D", "IFCAXIS2PLACEMENT2D") and aa:
+                    pt_t, pt_a = _ent_args(aa[0])
+                    if pt_t == "IFCCARTESIANPOINT" and pt_a:
+                        c = _parse_tuple_floats(pt_a[0])
+                        if c:
+                            ox = c[0]
+                            oy = c[1] if len(c) > 1 else 0.0
+                            oz = c[2] if len(c) > 2 else 0.0
+                    ref_idx = 2 if at == "IFCAXIS2PLACEMENT3D" else 1
+                    if len(aa) > ref_idx and aa[ref_idx].startswith("#"):
+                        dt, da = _ent_args(aa[ref_idx])
+                        if dt == "IFCDIRECTION" and da:
+                            d = _parse_tuple_floats(da[0])
+                            if d and len(d) >= 2:
+                                norm = (d[0] * d[0] + d[1] * d[1]) ** 0.5
+                                if norm > 1e-9:
+                                    ux, uy = d[0] / norm, d[1] / norm
+                return ox, oy, oz, ux, uy
+
+            def _apply_xy(pts, ox, oy, ux, uy):
+                vx, vy = -uy, ux
+                return [(ox + x * ux + y * vx, oy + x * uy + y * vy) for x, y in pts]
+
+            def _placement_chain(lp_ref):
+                chain = []
+                cur = lp_ref
+                for _ in range(10):
+                    lt, la = _ent_args(cur)
+                    if lt != "IFCLOCALPLACEMENT" or len(la) < 2:
+                        break
+                    chain.append(_axis2_xy(la[1]))
+                    cur = la[0]
+                return chain
+
+            def _profile_pts_2d(prof_ref):
+                pt, pa = _ent_args(prof_ref)
+                if pt == "IFCARBITRARYCLOSEDPROFILEDEF" and len(pa) >= 3:
+                    ct, ca = _ent_args(pa[2])
+                    if ct == "IFCINDEXEDPOLYCURVE" and ca:
+                        lt, la = _ent_args(ca[0])
+                        if lt in ("IFCCARTESIANPOINTLIST2D", "IFCCARTESIANPOINTLIST3D") and la:
+                            raw = la[0]
+                            if raw.startswith("(") and raw.endswith(")"):
+                                pts = []
+                                for item in _split_step_args(raw[1:-1]):
+                                    c = _parse_tuple_floats(item)
+                                    if c and len(c) >= 2:
+                                        pts.append((c[0], c[1]))
+                                return pts
+                    elif ct == "IFCPOLYLINE" and ca and ca[0].startswith("(") and ca[0].endswith(")"):
+                        pts = []
+                        for pref in _split_step_args(ca[0][1:-1]):
+                            ptt, pta = _ent_args(pref)
+                            if ptt == "IFCCARTESIANPOINT" and pta:
+                                c = _parse_tuple_floats(pta[0])
+                                if c and len(c) >= 2:
+                                    pts.append((c[0], c[1]))
+                        return pts
+                elif pt == "IFCRECTANGLEPROFILEDEF" and len(pa) >= 5:
+                    xd, yd = _parse_float(pa[3]), _parse_float(pa[4])
+                    if xd and yd and xd > 0 and yd > 0:
+                        hx, hy = 0.5 * xd, 0.5 * yd
+                        pts = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
+                        if pa[2].startswith("#"):
+                            ox, oy, _, ux, uy = _axis2_xy(pa[2])
+                            pts = _apply_xy(pts, ox, oy, ux, uy)
+                        return pts
+                elif pt == "IFCCIRCLEPROFILEDEF" and len(pa) >= 4:
+                    r = _parse_float(pa[3])
+                    if r and r > 0:
+                        pts = [(-r, -r), (r, -r), (r, r), (-r, r)]
+                        if pa[2].startswith("#"):
+                            ox, oy, _, ux, uy = _axis2_xy(pa[2])
+                            pts = _apply_xy(pts, ox, oy, ux, uy)
+                        return pts
+                return []
+
+            bldg_boxes = []
+            for eid, (etype, args_str) in entities.items():
+                if etype != "IFCBUILDING":
+                    continue
+                ba = _split_step_args(args_str)
+                if len(ba) < 7 or not ba[6].startswith("#"):
+                    continue
+                bname = ba[2].strip().strip("'") if len(ba) > 2 and ba[2] != "$" else ("#" + eid)
+                chain = _placement_chain(ba[5]) if ba[5].startswith("#") else []
+                pds_t, pds_a = _ent_args(ba[6])
+                if pds_t != "IFCPRODUCTDEFINITIONSHAPE" or len(pds_a) < 3:
+                    continue
+                reps_tok = pds_a[2]
+                if not (reps_tok.startswith("(") and reps_tok.endswith(")")):
+                    continue
+                all_pts = []
+                z_lo, z_hi = None, None
+                for rref in _split_step_args(reps_tok[1:-1]):
+                    rt, ra = _ent_args(rref)
+                    if rt != "IFCSHAPEREPRESENTATION" or len(ra) < 4:
+                        continue
+                    items_tok = ra[3]
+                    if not (items_tok.startswith("(") and items_tok.endswith(")")):
+                        continue
+                    for iref in _split_step_args(items_tok[1:-1]):
+                        it, ia = _ent_args(iref)
+                        if it == "IFCEXTRUDEDAREASOLID" and len(ia) >= 4:
+                            pts = _profile_pts_2d(ia[0])
+                            if not pts:
+                                continue
+                            ox, oy, oz, ux, uy = _axis2_xy(ia[1]) if ia[1].startswith("#") else (0.0, 0.0, 0.0, 1.0, 0.0)
+                            pts = _apply_xy(pts, ox, oy, ux, uy)
+                            depth = _parse_float(ia[3]) or 0.0
+                            z0, z1 = min(oz, oz + depth), max(oz, oz + depth)
+                            for cox, coy, coz, cux, cuy in chain:
+                                pts = _apply_xy(pts, cox, coy, cux, cuy)
+                                z0 += coz
+                                z1 += coz
+                            all_pts.extend(pts)
+                            z_lo = z0 if z_lo is None else min(z_lo, z0)
+                            z_hi = z1 if z_hi is None else max(z_hi, z1)
+                if len(all_pts) >= 3:
+                    xs = [p0[0] for p0 in all_pts]
+                    ys = [p0[1] for p0 in all_pts]
+                    bldg_boxes.append((bname, min(xs), min(ys), max(xs), max(ys), z_lo, z_hi))
+            if len(bldg_boxes) >= 2:
+                eps = 1.0 if unit == "mm" else 1e-3
+                overlaps = []
+                for i_b in range(len(bldg_boxes)):
+                    na, ax0, ay0, ax1, ay1, az0, az1 = bldg_boxes[i_b]
+                    for j_b in range(i_b + 1, len(bldg_boxes)):
+                        nb, bx0, by0, bx1, by1, bz0, bz1 = bldg_boxes[j_b]
+                        ox = min(ax1, bx1) - max(ax0, bx0)
+                        oy = min(ay1, by1) - max(ay0, by0)
+                        if ox > eps and oy > eps:
+                            overlaps.append("%s vs %s (dx=%.2f, dy=%.2f)" % (na, nb, ox, oy))
+                if overlaps:
+                    diags.append(
+                        "IFC OVERLAP WARNING: %d pair(s) of IfcBuilding footprints overlap (%s)"
+                        % (len(overlaps), "; ".join(overlaps[:5]))
                     )
     try:
         import ifcopenshell
@@ -1596,22 +1765,26 @@ class Agent:
     self.tools = tools
     self.budget = budget
     self.steps = 0
+    self.last_error: str | None = None
 
   @staticmethod
   def before(until: float | None, margin: float = 0) -> bool:
     return until is None or time.monotonic() < until - margin
 
-  async def run(self, messages: list[dict[str, Any]], read_only: bool, until: float | None, label: str, final: bool = False, watch: "DeliveryWatch | None" = None) -> str:
+  async def run(self, messages: list[dict[str, Any]], read_only: bool, until: float | None, label: str, final: bool = False, watch: "DeliveryWatch | None" = None, phase_steps: int | None = None) -> str:
     """Tool loop until the model replies without tool calls, or time/steps run out."""
     specs = self.tools.specs(read_only)
     last_text = ""
     nudges = 0
     warned = False
+    self.last_error = None
+    phase_start = self.steps
     while True:
       if self.s.cancelled.is_set():
         raise Cancelled()
-      if not self.before(until, 20) or self.steps >= MAX_STEPS:
-        await self.s.log(f"{label}: stopping loop (time or step limit)")
+      phase_used = self.steps - phase_start
+      if not self.before(until, 20) or self.steps >= MAX_STEPS or (phase_steps is not None and phase_used >= phase_steps):
+        await self.s.log(f"{label}: stopping loop (time or step limit; phase_steps={phase_used}/{phase_steps})")
         break
       if self.budget.total > TOKEN_CAP * TOKEN_SOFT and label != "wrap":
         await self.s.log(f"{label}: token soft limit reached ({self.budget.total})")
@@ -1622,9 +1795,11 @@ class Agent:
         directive = await watch.check(self.steps)
         if directive:
           messages.append({"role": "user", "content": directive})
-      if until is not None and not warned and time.monotonic() > until - WRAP_UP_SEC:
+      near_time = until is not None and time.monotonic() > until - WRAP_UP_SEC
+      near_steps = phase_steps is not None and phase_steps >= 6 and phase_used >= phase_steps - 3
+      if not warned and (near_time or near_steps):
         warned = True
-        messages.append({"role": "user", "content": "Time for this phase is nearly up. Make sure every deliverable is written in its final form now, then reply with your summary."})
+        messages.append({"role": "user", "content": "Time or step budget for this phase is nearly up. Make sure every deliverable is written in its final form now, then reply with your summary."})
       try:
         reply = await self.model.chat(messages, specs, until)
       except ModelError as exc:
@@ -1633,9 +1808,11 @@ class Agent:
           try:
             reply = await self.model.chat(messages, specs, until)
           except ModelError as exc2:
+            self.last_error = str(exc2)
             await self.s.log(f"{label}: model failed: {exc2}")
             break
         else:
+          self.last_error = str(exc)
           await self.s.log(f"{label}: model failed: {exc}")
           break
       self.steps += 1
@@ -1679,7 +1856,7 @@ class Agent:
         self.tools.pending_images = []
     # Phase ended by time/budget: ask for a summary without tools if there is still a little time.
     hard_end = None if until is None else until + WRAP_UP_SEC
-    if self.before(hard_end, 30) and not self.s.cancelled.is_set():
+    if self.last_error is None and self.before(hard_end, 30) and not self.s.cancelled.is_set():
       messages.append({"role": "user", "content": "Stop using tools and reply with your summary of the current state and deliverables."})
       try:
         reply = await self.model.chat(messages, None, hard_end)
@@ -1748,7 +1925,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
         {"role": "system", "content": SYSTEM + "\n\n" + PLANNER},
         {"role": "user", "content": f"# Task\n{task}\n\n{ctx}"},
     ]
-    plan = await agent.run(plan_msgs, True, plan_until, "plan")
+    plan = await agent.run(plan_msgs, True, plan_until, "plan", phase_steps=PLAN_MAX_STEPS)
     await session.log(f"plan ({budget.total} tokens so far): {plan[:1500]}")
 
   reserve = RESERVE_SHARE if long_task else 0.15
@@ -1762,13 +1939,13 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       )},
   ]
   watch = DeliveryWatch(session, rc, total)
-  summary = await agent.run(work, False, work_until, "work", final=True, watch=watch)
+  summary = await agent.run(work, False, work_until, "work", final=True, watch=watch, phase_steps=WORK_MAX_STEPS)
   delivered = await watch.refresh()
   # The worker stopped on its own without delivering: push it once more while execution time remains.
-  if not delivered and agent.before(work_until, 120) and budget.total <= TOKEN_CAP * TOKEN_SOFT:
+  if not delivered and agent.last_error is None and agent.before(work_until, 120) and budget.total <= TOKEN_CAP * TOKEN_SOFT:
     await session.log("work ended with no real deliverable; injecting early-delivery directive")
     work.append({"role": "user", "content": EARLY_DIRECTIVE.format(pct=int(watch.progress(agent.steps) * 100)) + " Do not finish until they exist."})
-    summary = await agent.run(work, False, work_until, "work-deliver", final=True, watch=watch) or summary
+    summary = await agent.run(work, False, work_until, "work-deliver", final=True, watch=watch, phase_steps=FIX_MAX_STEPS) or summary
     delivered = await watch.refresh()
   status = await deliverable_status(session, rc)
   report, delivered = await delivery_report(session, rc)
@@ -1798,24 +1975,35 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
             )
         )},
     ]
-    verdict = await agent.run(review, True, review_until, f"review{rounds}")
+    verdict = await agent.run(review, True, review_until, f"review{rounds}", phase_steps=REVIEW_MAX_STEPS)
+    review_err = agent.last_error
+    if review_err:
+      verdict = f"REVIEW_ERROR: {review_err}"
     first = verdict.strip().splitlines()[0].strip("*_ .#").upper() if verdict.strip() else ""
     missing = "MISSING:" in status or "no deliverable files found" in status or not delivered
-    det_error = any(tok in status for tok in ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "CORRUPT ", "py_compile: FAIL"))
+    det_error = any(tok in status for tok in ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "CORRUPT ", "py_compile: FAIL"))
     await session.log(f"review {rounds}: {verdict[:1200]}")
-    if not verdict.strip() or (first == "PASS" and not missing and not det_error):
+    if review_err:
+      if not missing and not det_error:
+        break
+    elif not verdict.strip() or (first == "PASS" and not missing and not det_error):
       break
     left = session.time_left()
     if left is not None and left < 180:
       break
     fix_until = None if session.deadline is None else session.deadline - 90
-    note = f"An independent reviewer checked your deliverables and found these gaps:\n{verdict}\n\n"
+    if review_err:
+      note = "The independent review could not complete due to a model error, but deterministic checks flagged issues below that must be resolved.\n\n"
+    else:
+      note = f"An independent reviewer checked your deliverables and found these gaps:\n{verdict}\n\n"
     if missing:
       note += "Some required deliverables appear to be missing or are still unchanged shipped stubs/placeholders. Write every required deliverable to its exact path now.\n\n"
     if det_error:
-      note += "Deterministic deliverable checks flagged one or more errors or unit-scale warnings in the status below. You MUST fix every deterministic error and warning before finishing.\n\n"
-    work.append({"role": "user", "content": note + f"Deterministic deliverable status:\n{status}\n\nFix every gap, re-run your checks, and make sure each deliverable is written to its required path. Then reply with your updated summary."})
-    summary = await agent.run(work, False, fix_until, f"fix{rounds}", final=True, watch=watch) or summary
+      note += "Deterministic deliverable checks flagged one or more errors, unit-scale warnings, or geometry overlap warnings in the status below. You MUST fix every deterministic error and warning before finishing.\n\n"
+    work.append({"role": "user", "content": note + f"Deterministic deliverable status:\n{status}\n\nFix every gap cohesively in as few iterations as possible (batch related edits and run one comprehensive build-and-verify script per pass), re-run your checks, and make sure each deliverable is written to its required path. Then reply with your updated summary."})
+    summary = await agent.run(work, False, fix_until, f"fix{rounds}", final=True, watch=watch, phase_steps=FIX_MAX_STEPS) or summary
+    if agent.last_error:
+      break
     status = await deliverable_status(session, rc)
     report, delivered = await delivery_report(session, rc)
     status = status + "\n" + report
