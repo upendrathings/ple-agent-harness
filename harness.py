@@ -2,6 +2,11 @@
 
 Flow for each task:
 
+v3.4 adds: deterministic HEADER-ONLY SHEET ERROR for multi-sheet workbooks and
+IFC EXPRESS ERROR (IfcProject Name + ifcopenshell.validate) in package hygiene,
+a post-fix hygiene re-check logged to serve.log, and catalogue-ID grounding /
+exhaustive requirement-register guidance.
+
 v3 adds: deterministic structured-file & physical-unit verification
 (STEP/IFC reference & unit-scale checks + ifcopenshell validation),
 automatic recon discovery of task-provided validator/oracle scripts,
@@ -113,6 +118,8 @@ Operating rules:
 - Applications: when MCP application tools are listed, use them (mcp_call) rather than raw REST/HTTP calls to the same apps, especially if a REST call returns 401, 403 or Unauthenticated. Look for app credentials in project docs only if the MCP tools cannot do the action. Required app side effects are graded too.
 - Work efficiently in batches: read related files together, make cohesive multi-part edits in one write/script instead of 1-line micro-edits, run one comprehensive build-and-verify script per iteration, and avoid re-reading unchanged files.
 - Keep tool output small: filter with grep/head, extract text from PDFs with pdftotext -layout, and avoid dumping whole manuals.
+- Verbatim catalogue/spec grounding: never invent component, material, product, or code IDs (or combinations of them). Every referenced ID must be copied verbatim from the task's provided reference tables, catalogues or specifications, and cross-checked against those sources in code before you write it.
+- Exhaustive requirement register: when the deliverables include a requirement/constraint register, enumerate every hard requirement from the specification with its exact values, units and source clause, rather than filing a partial sample.
 - Never modify or delete project input files. Stop background processes you started before finishing.
 - When finished, reply with a concise final summary: each deliverable path, what it contains, key results and assumptions, and the checks you ran and their outcomes. The graders read this summary."""
 
@@ -131,10 +138,12 @@ REVIEWER = """You are an independent senior reviewer checking another engineer's
 Check against the task instruction and the governing documents:
 - Every required deliverable exists at the exact required path, opens cleanly, and uses the required format/template with all required sections, sheets or files. An unchanged shipped stub, placeholder (.keep), or empty template is NOT a deliverable.
 - Values, units, signs, dates, identifiers and references are correct and consistent with the sources; recompute key numbers yourself with Python.
+- Verbatim catalogue/spec grounding: check in code that every component, material, product, or code ID (and combination) used in the deliverables appears verbatim in the task's provided reference tables, catalogues or specifications; flag any invented or altered ID.
+- Exhaustive requirement register: when the deliverables include a requirement/constraint register, confirm it enumerates every hard requirement from the specification with exact values, not a partial sample.
 - Every hard safety/feasibility/code constraint is satisfied; flag violations precisely.
 
 Verify independently and by execution. Do not trust the worker's own checker or summary:
-1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, ZERO-BYTE FILE ERROR, CORRUPT FILE ERROR, SYNTAX ERROR, UNIT SCALE WARNING, or IFC OVERLAP WARNING is present.
+1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, ZERO-BYTE FILE ERROR, CORRUPT FILE ERROR, HEADER-ONLY SHEET ERROR, IFC EXPRESS ERROR, SYNTAX ERROR, UNIT SCALE WARNING, or IFC OVERLAP WARNING is present.
 2. Task-provided validators / oracles: if the workspace ships a validator, verifier, or oracle client script, run it independently against the deliverable during review and confirm every check passes.
 3. Anti-self-deception: NEVER trust a self-written checker's "0 errors", "0 clashes", or "PASS" printout without reading the checker script's code to confirm no checks are hardcoded, stubbed, skipped, or returning constant zeros. Always verify physical coordinate ranges, bounding boxes, and unit consistency directly on the generated deliverable file itself.
 4. Script deliverables: run each script exactly as the task's CLI contract specifies (same arguments, working directory and inputs), then open and inspect the artifact it generates.
@@ -772,6 +781,157 @@ def _scan_fenced_blocks(label, text):
             except ImportError:
                 pass
 
+def _nonempty_rows(rows):
+    return sum(1 for r in rows if any(v is not None and str(v).strip() not in ("", "None") for v in r))
+
+def _check_header_only_sheets(label, sheet_rows):
+    # sheet_rows: list of (sheet_name, rows). Multi-sheet workbook with >= 4 sheets.
+    n = len(sheet_rows)
+    if n < 4:
+        return
+    counts = [(name, _nonempty_rows(rows)) for name, rows in sheet_rows]
+    header_only = [name for name, c in counts if c <= 1]
+    populated = [name for name, c in counts if c >= 2]
+    k = len(header_only)
+    if populated and (k * 2 >= n or k >= 3):
+        issues.append("HEADER-ONLY SHEET ERROR: %s has %d/%d header-only sheets (%s)" % (label, k, n, ", ".join(header_only[:20])))
+
+def _split_step_args_h(s):
+    args, buf, depth, instr = [], [], 0, False
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if instr:
+            buf.append(c)
+            if c == "'":
+                if i + 1 < len(s) and s[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                instr = False
+        elif c == "'":
+            instr = True
+            buf.append(c)
+        elif c == "(":
+            depth += 1
+            buf.append(c)
+        elif c == ")":
+            depth -= 1
+            buf.append(c)
+        elif c == "," and depth == 0:
+            args.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(c)
+        i += 1
+    args.append("".join(buf).strip())
+    return args
+
+def _ifc_project_arg_strings(text):
+    out = []
+    up = text.upper()
+    pos = 0
+    while True:
+        k = up.find("IFCPROJECT", pos)
+        if k < 0:
+            break
+        j = k + len("IFCPROJECT")
+        while j < len(text) and text[j] in " \t\r\n":
+            j += 1
+        if j >= len(text) or text[j] != "(":
+            pos = k + 1
+            continue
+        # find matching close paren, respecting strings
+        depth, instr, m = 0, False, j
+        while m < len(text):
+            c = text[m]
+            if instr:
+                if c == "'":
+                    if m + 1 < len(text) and text[m + 1] == "'":
+                        m += 2
+                        continue
+                    instr = False
+            elif c == "'":
+                instr = True
+            elif c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            m += 1
+        out.append(text[j + 1:m])
+        pos = m + 1
+    return out
+
+def _name_missing(tok):
+    t = tok.strip()
+    if t in ("$", "", "*"):
+        return True
+    if t.startswith("'") and t.endswith("'") and len(t) >= 2:
+        return t[1:-1].replace("''", "'").strip() == ""
+    return False
+
+def _check_ifc_express(label, data):
+    text = data.decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else str(data)
+    missing_name = False
+    checked_with_ifc = False
+    model = None
+    ifc = None
+    try:
+        import ifcopenshell as ifc
+    except Exception:
+        ifc = None
+    tmp_path = None
+    if ifc is not None:
+        try:
+            import tempfile
+            fd, tmp_path = tempfile.mkstemp(suffix=".ifc")
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data if isinstance(data, (bytes, bytearray)) else text.encode("utf-8"))
+            model = ifc.open(tmp_path)
+            checked_with_ifc = True
+            for proj in model.by_type("IfcProject"):
+                nm = getattr(proj, "Name", None)
+                if nm is None or str(nm).strip() == "":
+                    missing_name = True
+        except Exception:
+            model = None
+    if not checked_with_ifc:
+        for argstr in _ifc_project_arg_strings(text):
+            args = _split_step_args_h(argstr)
+            if len(args) < 3 or _name_missing(args[2]):
+                missing_name = True
+    if missing_name:
+        issues.append("IFC EXPRESS ERROR: %s: IfcProject missing required Name" % label)
+    if model is not None:
+        try:
+            import ifcopenshell.validate as _iv
+            logger = _iv.json_logger()
+            _iv.validate(model, logger)
+            stmts = list(getattr(logger, "statements", None) or [])
+            try:
+                _iv.validate(model, logger, express_rules=True)
+                allt = list(getattr(logger, "statements", None) or [])
+                # WHERE-rule violations that the grader enforces on IfcProject (e.g. exists(self.Name))
+                for st in allt[len(stmts):]:
+                    msg = str(st.get("message") if isinstance(st, dict) else st)
+                    if "IfcProject" in msg and "exists(self.Name)" in msg and not missing_name:
+                        issues.append("IFC EXPRESS ERROR: %s: IfcProject missing required Name" % label)
+                        missing_name = True
+            except Exception:
+                pass
+            if stmts:
+                sample = [" ".join(str(st.get("message") if isinstance(st, dict) else st).split())[:160] for st in stmts[:3]]
+                issues.append("IFC EXPRESS ERROR: %s: %d schema violation(s): %s" % (label, len(stmts), " | ".join(sample)))
+        except Exception:
+            pass
+    if tmp_path:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
 def scan_file(label, name, data):
     low = name.lower()
     try:
@@ -796,6 +956,9 @@ def scan_file(label, name, data):
         elif low.endswith((".md", ".txt")):
             text = data.decode("utf-8", "replace")
             _scan_fenced_blocks(label, text)
+        elif low.endswith(".ifc"):
+            if data:
+                _check_ifc_express(label, data)
         elif low.endswith(".xlsx"):
             if not data:
                 issues.append("ZERO-BYTE FILE ERROR: %s is 0 bytes" % label)
@@ -812,8 +975,10 @@ def scan_file(label, name, data):
                     return
                 formula_cells = 0
                 numeric_cells = 0
+                sheet_rows = []
                 for ws in wb.worksheets:
                     rows = [list(r) for r in ws.iter_rows(values_only=True)][:5000]
+                    sheet_rows.append((ws.title, rows))
                     scan_rows(label + "[" + ws.title + "]", rows)
                     _check_sparse_register(label + "[" + ws.title + "]", rows)
                     for r in rows:
@@ -822,6 +987,8 @@ def scan_file(label, name, data):
                                 formula_cells += 1
                             elif isinstance(v, (int, float)) and not isinstance(v, bool):
                                 numeric_cells += 1
+                if len(wb.worksheets) >= 2:
+                    _check_header_only_sheets(label, sheet_rows)
                 if len(wb.worksheets) >= 2 and numeric_cells >= 15 and formula_cells == 0:
                     issues.append("SPREADSHEET WARNING: %s has 0 Excel formulas across %d numeric cells — verify whether live formulas are required" % (label, numeric_cells))
             except ImportError:
@@ -1993,6 +2160,9 @@ def context_block(session: Session, rc: Recon) -> str:
   return "\n\n".join(parts)
 
 
+DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "IFC EXPRESS ERROR:", "CORRUPT ", "py_compile: FAIL")
+
+
 async def solve(session: Session) -> str:
   budget = Budget()
   model = Model(session, budget)
@@ -2080,7 +2250,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       verdict = f"REVIEW_ERROR: {review_err}"
     first = verdict.strip().splitlines()[0].strip("*_ .#").upper() if verdict.strip() else ""
     missing = "MISSING:" in status or "no deliverable files found" in status or not delivered
-    det_error = any(tok in status for tok in ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "CORRUPT ", "py_compile: FAIL"))
+    det_error = any(tok in status for tok in ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "IFC EXPRESS ERROR:", "CORRUPT ", "py_compile: FAIL"))
     await session.log(f"review {rounds}: {verdict[:1200]}")
     if review_err:
       if not missing and not det_error:
@@ -2106,6 +2276,45 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     status = await deliverable_status(session, rc)
     report, delivered = await delivery_report(session, rc)
     status = status + "\n" + report
+
+  # Post-fix hygiene: always re-run the deterministic hygiene checks after the final fix round
+  # so any post-fix regression is recorded in serve.log.
+  try:
+    post_status = await deliverable_status(session, rc)
+    post_report, post_delivered = await delivery_report(session, rc)
+    post = post_status + "\n" + post_report
+    post_missing = "MISSING:" in post or "no deliverable files found" in post or not post_delivered
+    post_det = any(tok in post for tok in DET_ERROR_TOKENS)
+    prev_det = any(tok in status for tok in DET_ERROR_TOKENS)
+    await session.log(
+        f"post-fix hygiene (fix rounds used={rounds}/{MAX_FIX_ROUNDS}): det_error={post_det} (before={prev_det}); "
+        f"delivered={post_delivered}; status: {post[:1500]}"
+    )
+    status, delivered = post, post_delivered
+    left = session.time_left()
+    if (
+        post_det and rounds < MAX_FIX_ROUNDS and agent.last_error is None
+        and (left is None or left >= 180)
+        and budget.total <= TOKEN_CAP * TOKEN_SOFT
+    ):
+      rounds += 1
+      await session.log(f"post-fix hygiene found deterministic errors; running fast repair step (fix{rounds}) within fix cap")
+      fix_until = None if session.deadline is None else session.deadline - 90
+      work.append({"role": "user", "content": (
+          "Final deterministic deliverable checks (including package hygiene) flagged errors that must be fixed before issue. "
+          "Fix every deterministic error below in as few iterations as possible, re-run the checks, and make sure each deliverable is written to its required path."
+          + (" Some required deliverables appear to be missing." if post_missing else "")
+          + f"\n\nDeterministic deliverable status:\n{post}\n\nThen reply with your updated summary."
+      )})
+      summary = await agent.run(work, False, fix_until, f"fix{rounds}", final=True, watch=watch, phase_steps=FIX_MAX_STEPS) or summary
+      rep_status = await deliverable_status(session, rc)
+      rep_report, delivered = await delivery_report(session, rc)
+      status = rep_status + "\n" + rep_report
+      await session.log(f"after post-fix repair: det_error={any(tok in status for tok in DET_ERROR_TOKENS)}; status: {status[:1500]}")
+  except Cancelled:
+    raise
+  except Exception as exc:
+    await session.log(f"post-fix hygiene error: {exc}")
 
   final = summary or session.final_message or ("Deliverable status:\n" + status)
   session.final_message = final
