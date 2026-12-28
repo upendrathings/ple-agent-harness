@@ -109,7 +109,7 @@ Operating rules:
 - Hard constraints first. Safety, code and feasibility constraints are gates: on constraint/objective tasks any failed hard constraint caps the score (s = 0.4*p + 0.6*G*O'). Satisfy every hard constraint with margin before optimising cost or other objectives. Build your own checker script that evaluates each constraint from the governing documents and run it on your deliverable.
 - Task-provided validators and oracles: if the workspace ships a validator, verifier, or oracle client script, you MUST inspect and run it against your final deliverable and resolve every failure it reports before finishing.
 - Watch for superseded or cancelled documents, addenda, revisions and documents written for a different project or structure; identify the governing revision explicitly.
-- Respect deliverable contracts exactly (required file names inside zips, IFC entity classes, PredefinedType and ObjectType values, property-set names, spreadsheet sheet names, document headings). Search the project files and task statement for the contract before guessing; if a contract detail is genuinely missing, follow the closest stated example and standard practice.
+- Respect deliverable contracts exactly (required file names inside zips, exact JSON/YAML keys and unit suffixes like _in/_mm/_usd, CSV/XLSX column headers, live spreadsheet formulas when requested, IFC entity classes, PredefinedType and ObjectType values, property-set names, spreadsheet sheet names, document headings). Search the project files and task statement for the contract before guessing; if a contract detail is genuinely missing, follow the closest stated example and standard practice.
 - Applications: when MCP application tools are listed, use them (mcp_call) rather than raw REST/HTTP calls to the same apps, especially if a REST call returns 401, 403 or Unauthenticated. Look for app credentials in project docs only if the MCP tools cannot do the action. Required app side effects are graded too.
 - Work efficiently in batches: read related files together, make cohesive multi-part edits in one write/script instead of 1-line micro-edits, run one comprehensive build-and-verify script per iteration, and avoid re-reading unchanged files.
 - Keep tool output small: filter with grep/head, extract text from PDFs with pdftotext -layout, and avoid dumping whole manuals.
@@ -134,7 +134,7 @@ Check against the task instruction and the governing documents:
 - Every hard safety/feasibility/code constraint is satisfied; flag violations precisely.
 
 Verify independently and by execution. Do not trust the worker's own checker or summary:
-1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, UNIT SCALE WARNING, or IFC OVERLAP WARNING is present.
+1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, SYNTAX ERROR, UNIT SCALE WARNING, or IFC OVERLAP WARNING is present.
 2. Task-provided validators / oracles: if the workspace ships a validator, verifier, or oracle client script, run it independently against the deliverable during review and confirm every check passes.
 3. Anti-self-deception: NEVER trust a self-written checker's "0 errors", "0 clashes", or "PASS" printout without reading the checker script's code to confirm no checks are hardcoded, stubbed, skipped, or returning constant zeros. Always verify physical coordinate ranges, bounding boxes, and unit consistency directly on the generated deliverable file itself.
 4. Script deliverables: run each script exactly as the task's CLI contract specifies (same arguments, working directory and inputs), then open and inspect the artifact it generates.
@@ -726,25 +726,94 @@ def scan_json(label, obj, path="$"):
     elif isinstance(obj, float) and obj != obj:
         issues.append("%s: NaN at %s" % (label, path))
 
+def _check_sparse_register(label, rows):
+    low = label.lower()
+    if "register" not in low and "constraint" not in low:
+        return
+    non_empty = [r for r in rows if any(str(v).strip() not in ("", "None") for v in r)]
+    data_rows = max(0, len(non_empty) - 1)
+    if data_rows <= 3:
+        issues.append("SPARSE REGISTER WARNING: %s has only %d data row(s) — verify all governing requirements are recorded" % (label, data_rows))
+
+def _scan_fenced_blocks(label, text):
+    # Check both properly closed and truncated/unclosed fenced json/yaml blocks
+    pos = 0
+    block_idx = 0
+    open_re = re.compile(r"(?m)^\s*```\s*(json|yaml|yml)\b[^\n]*\n", re.I)
+    close_re = re.compile(r"(?m)^\s*```\s*$")
+    while True:
+        m = open_re.search(text, pos)
+        if not m:
+            break
+        block_idx += 1
+        lang = m.group(1).lower()
+        body_start = m.end()
+        mc = close_re.search(text, body_start)
+        if not mc:
+            issues.append("SYNTAX ERROR: %s: unclosed/truncated fenced %s block #%d" % (label, lang, block_idx))
+            break
+        body = text[body_start:mc.start()]
+        pos = mc.end()
+        if lang == "json":
+            try:
+                obj = json.loads(body)
+                scan_json("%s[fenced-json#%d]" % (label, block_idx), obj)
+            except ValueError as ve:
+                issues.append("SYNTAX ERROR: %s: fenced json block #%d failed to parse: %s" % (label, block_idx, str(ve)[:140]))
+        elif lang in ("yaml", "yml"):
+            try:
+                import yaml
+                try:
+                    obj = yaml.safe_load(body)
+                    if obj is not None:
+                        scan_json("%s[fenced-yaml#%d]" % (label, block_idx), obj)
+                except Exception as ye:
+                    issues.append("SYNTAX ERROR: %s: fenced yaml block #%d failed to parse: %s" % (label, block_idx, str(ye)[:140]))
+            except ImportError:
+                pass
+
 def scan_file(label, name, data):
     low = name.lower()
     try:
         if low.endswith((".csv", ".tsv")):
             text = data.decode("utf-8", "replace")
-            scan_rows(label, csv.reader(io.StringIO(text), delimiter="\t" if low.endswith(".tsv") else ","))
+            try:
+                rows = list(csv.reader(io.StringIO(text), delimiter="\t" if low.endswith(".tsv") else ","))
+            except csv.Error as ce:
+                issues.append("SYNTAX ERROR: %s: invalid CSV: %s" % (label, ce))
+                return
+            if not rows or not any(str(v).strip() for v in rows[0]):
+                issues.append("SYNTAX ERROR: %s: empty CSV or missing header row" % label)
+                return
+            scan_rows(label, rows)
+            _check_sparse_register(label, rows)
         elif low.endswith(".json"):
             text = data.decode("utf-8", "replace")
             try:
                 scan_json(label, json.loads(text))
-            except ValueError:
-                if re.search(r"\bNaN\b", text):
-                    issues.append("%s: contains NaN and is not valid JSON" % label)
+            except ValueError as ve:
+                issues.append("SYNTAX ERROR: %s: invalid JSON: %s" % (label, str(ve)[:140]))
+        elif low.endswith((".md", ".txt")):
+            text = data.decode("utf-8", "replace")
+            _scan_fenced_blocks(label, text)
         elif low.endswith(".xlsx"):
             try:
                 import openpyxl
                 wb = openpyxl.load_workbook(io.BytesIO(data), data_only=False)
+                formula_cells = 0
+                numeric_cells = 0
                 for ws in wb.worksheets:
-                    scan_rows(label + "[" + ws.title + "]", ws.iter_rows(values_only=True))
+                    rows = [list(r) for r in ws.iter_rows(values_only=True)][:5000]
+                    scan_rows(label + "[" + ws.title + "]", rows)
+                    _check_sparse_register(label + "[" + ws.title + "]", rows)
+                    for r in rows:
+                        for v in r:
+                            if isinstance(v, str) and v.startswith("="):
+                                formula_cells += 1
+                            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                                numeric_cells += 1
+                if len(wb.worksheets) >= 2 and numeric_cells >= 15 and formula_cells == 0:
+                    issues.append("SPREADSHEET WARNING: %s has 0 Excel formulas across %d numeric cells — verify whether live formulas are required" % (label, numeric_cells))
             except ImportError:
                 z = zipfile.ZipFile(io.BytesIO(data))
                 blob = " ".join(z.read(n).decode("utf-8", "replace") for n in z.namelist() if n.endswith(".xml"))
@@ -1981,7 +2050,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       verdict = f"REVIEW_ERROR: {review_err}"
     first = verdict.strip().splitlines()[0].strip("*_ .#").upper() if verdict.strip() else ""
     missing = "MISSING:" in status or "no deliverable files found" in status or not delivered
-    det_error = any(tok in status for tok in ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "CORRUPT ", "py_compile: FAIL"))
+    det_error = any(tok in status for tok in ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "CORRUPT ", "py_compile: FAIL"))
     await session.log(f"review {rounds}: {verdict[:1200]}")
     if review_err:
       if not missing and not det_error:
