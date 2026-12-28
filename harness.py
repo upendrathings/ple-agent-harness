@@ -2,6 +2,12 @@
 
 Flow for each task:
 
+v3.5 adds: frontier-model step caps (25/220/35/60), cache-preserving context &
+output budgets (1.8M chars / 65536 output / 24k tool clip), targeted edit_file
+tool, native MCP tool exposure (<=40 tools with schema sanitization), parallel
+read-only tool execution (capped at 8 inflight, serialized writes), shell 600s
+solver timeout docs, and tightened <10-row sparse-register warning.
+
 v3.4 adds: deterministic HEADER-ONLY SHEET ERROR for multi-sheet workbooks and
 IFC EXPRESS ERROR (IfcProject Name + ifcopenshell.validate) in package hygiene,
 a post-fix hygiene re-check logged to serve.log, and catalogue-ID grounding /
@@ -71,14 +77,16 @@ API_KEY = os.environ.get("MODEL_API_KEY") or os.environ.get("OPENAI_API_KEY") or
 
 TOKEN_CAP = _env_int("PLE_TOKEN_CAP", 100_000_000)
 TOKEN_SOFT = _env_float("PLE_TOKEN_SOFT_SHARE", 0.80)
-MAX_OUTPUT_TOKENS = _env_int("PLE_MAX_OUTPUT_TOKENS", 32000)
-CONTEXT_CHARS = _env_int("PLE_CONTEXT_CHARS", 600_000)
-TOOL_RESULT_CHARS = _env_int("PLE_TOOL_RESULT_CHARS", 16_000)
+MAX_OUTPUT_TOKENS = _env_int("PLE_MAX_OUTPUT_TOKENS", 65536)
+CONTEXT_CHARS = _env_int("PLE_CONTEXT_CHARS", 1_800_000)
+TOOL_RESULT_CHARS = _env_int("PLE_TOOL_RESULT_CHARS", 24_000)
 MAX_STEPS = _env_int("PLE_MAX_STEPS", 400)
-PLAN_MAX_STEPS = _env_int("PLE_PLAN_MAX_STEPS", 15)
-WORK_MAX_STEPS = _env_int("PLE_WORK_MAX_STEPS", 75)
-REVIEW_MAX_STEPS = _env_int("PLE_REVIEW_MAX_STEPS", 20)
-FIX_MAX_STEPS = _env_int("PLE_FIX_MAX_STEPS", 30)
+PLAN_MAX_STEPS = _env_int("PLE_PLAN_MAX_STEPS", 25)
+WORK_MAX_STEPS = _env_int("PLE_WORK_MAX_STEPS", 220)
+REVIEW_MAX_STEPS = _env_int("PLE_REVIEW_MAX_STEPS", 35)
+FIX_MAX_STEPS = _env_int("PLE_FIX_MAX_STEPS", 60)
+MCP_DIRECT_MAX_TOOLS = _env_int("PLE_MCP_DIRECT_MAX_TOOLS", 40)
+PARALLEL_TOOL_MAX_INFLIGHT = _env_int("PLE_PARALLEL_TOOL_MAX_INFLIGHT", 8)
 MAX_FIX_ROUNDS = _env_int("PLE_MAX_FIX_ROUNDS", 2)
 PLAN_SHARE = _env_float("PLE_PLAN_SHARE", 0.08)
 RESERVE_SHARE = _env_float("PLE_RESERVE_SHARE", 0.22)
@@ -115,8 +123,8 @@ Operating rules:
 - Task-provided validators and oracles: if the workspace ships a validator, verifier, or oracle client script, you MUST inspect and run it against your final deliverable and resolve every failure it reports before finishing.
 - Watch for superseded or cancelled documents, addenda, revisions and documents written for a different project or structure; identify the governing revision explicitly.
 - Respect deliverable contracts exactly (required file names inside zips, exact JSON/YAML keys and unit suffixes like _in/_mm/_usd, CSV/XLSX column headers, live spreadsheet formulas when requested, IFC entity classes, PredefinedType and ObjectType values, property-set names, spreadsheet sheet names, document headings). Search the project files and task statement for the contract before guessing; if a contract detail is genuinely missing, follow the closest stated example and standard practice.
-- Applications: when MCP application tools are listed, use them (mcp_call) rather than raw REST/HTTP calls to the same apps, especially if a REST call returns 401, 403 or Unauthenticated. Look for app credentials in project docs only if the MCP tools cannot do the action. Required app side effects are graded too.
-- Work efficiently in batches: read related files together, make cohesive multi-part edits in one write/script instead of 1-line micro-edits, run one comprehensive build-and-verify script per iteration, and avoid re-reading unchanged files.
+- Applications: when MCP application tools are listed, call them directly as tools (or via mcp_call) rather than raw REST/HTTP calls to the same apps, especially if a REST call returns 401, 403 or Unauthenticated. Look for app credentials in project docs only if the MCP tools cannot do the action. Required app side effects are graded too.
+- Work efficiently in batches: read related files together, prefer edit_file for targeted edits to existing files (saving output tokens and avoiding truncation), make cohesive multi-part edits in one edit/write/script instead of 1-line micro-edits, run one comprehensive build-and-verify script per iteration, and avoid re-reading unchanged files.
 - Keep tool output small: filter with grep/head, extract text from PDFs with pdftotext -layout, and avoid dumping whole manuals.
 - Verbatim catalogue/spec grounding: never invent component, material, product, or code IDs (or combinations of them). Every referenced ID must be copied verbatim from the task's provided reference tables, catalogues or specifications, and cross-checked against those sources in code before you write it.
 - Exhaustive requirement register: when the deliverables include a requirement/constraint register, enumerate every hard requirement from the specification with its exact values, units and source clause, rather than filing a partial sample.
@@ -741,7 +749,7 @@ def _check_sparse_register(label, rows):
         return
     non_empty = [r for r in rows if any(str(v).strip() not in ("", "None") for v in r)]
     data_rows = max(0, len(non_empty) - 1)
-    if data_rows <= 3:
+    if data_rows < 10:
         issues.append("SPARSE REGISTER WARNING: %s has only %d data row(s) — verify all governing requirements are recorded" % (label, data_rows))
 
 def _scan_fenced_blocks(label, text):
@@ -1215,16 +1223,94 @@ def fn(name: str, desc: str, props: dict[str, Any], required: list[str]) -> dict
   return {"type": "function", "function": {"name": name, "description": desc, "parameters": {"type": "object", "properties": props, "required": required}}}
 
 
-SHELL = fn("shell", "Run a bash command in the task container (starts in the working directory; cd and env do not persist). Returns exit code and combined output.", {"command": {"type": "string"}, "timeout_sec": {"type": "integer", "description": "default 120, max 600"}}, ["command"])
+SHELL = fn(
+    "shell",
+    "Run a bash command in the task container (starts in the working directory; cd and env do not persist). Returns exit code and combined output. Set timeout_sec up to 600 for long engineering solvers, FEM, or CAD scripts (default 120).",
+    {"command": {"type": "string"}, "timeout_sec": {"type": "integer", "description": "Timeout in seconds: default 120, up to 600 for long engineering solvers/FEM/CAD scripts"}},
+    ["command"],
+)
 READ = fn("read_file", "Read a text file from the task container. For PDF/DOCX/XLSX use shell with pdftotext or python instead.", {"path": {"type": "string"}, "start_line": {"type": "integer"}, "max_lines": {"type": "integer"}}, ["path"])
 WRITE = fn("write_file", "Write text content to a file in the task container (parent folders are created).", {"path": {"type": "string"}, "content": {"type": "string"}, "append": {"type": "boolean"}}, ["path", "content"])
+EDIT = fn(
+    "edit_file",
+    "Replace an exact unique substring in an existing text file. Fails if the file does not exist, old_string is not found, or old_string appears more than once (include more surrounding context). Prefer edit_file over write_file for targeted edits to existing files to save output tokens and avoid truncation.",
+    {"path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}},
+    ["path", "old_string", "new_string"],
+)
 IMAGE = fn("view_image", "Look at an image file (PNG/JPG drawing, plot, scan) in the task container. For PDF pages, render with pdftoppm first.", {"path": {"type": "string"}}, ["path"])
 MCP_CALL = fn("mcp_call", "Call a tool on one of the task's MCP servers. 'arguments' is an object matching the tool's schema.", {"server": {"type": "string"}, "tool": {"type": "string"}, "arguments": {"type": "object"}}, ["tool"])
 MCP_SCHEMA = fn("mcp_describe", "Show the full input schema of one MCP tool.", {"server": {"type": "string"}, "tool": {"type": "string"}}, ["tool"])
 STATUS = fn("deliverable_status", "List deliverable files currently present (paths, sizes), compare them with the recon baseline hashes (unchanged shipped stubs are flagged as not delivered), and run quick integrity and package-hygiene checks (zip integrity and freshness, python compile, office/pdf/ifc open, placeholder tokens).", {}, [])
 
-WORK_TOOLS = [SHELL, READ, WRITE, IMAGE, STATUS]
+WORK_TOOLS = [SHELL, READ, WRITE, EDIT, IMAGE, STATUS]
 READ_ONLY_TOOLS = [SHELL, READ, IMAGE, STATUS]
+
+BUILTIN_TOOL_NAMES = frozenset({
+    "shell", "read_file", "read", "write_file", "write", "edit_file", "edit",
+    "list_files", "view_image", "deliverable_status", "mcp_call", "mcp_describe",
+})
+READ_ONLY_PARALLEL_TOOLS = frozenset({"read_file", "read", "list_files", "mcp_describe"})
+_MCP_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+
+def _sanitize_schema_node(node: Any, depth: int = 0) -> dict[str, Any]:
+  if not isinstance(node, dict) or depth > 8:
+    return {"type": "string"}
+  out: dict[str, Any] = {}
+  desc = node.get("description")
+  if isinstance(desc, str) and desc.strip():
+    out["description"] = desc.strip()[:512]
+  raw_type = node.get("type")
+  if isinstance(raw_type, list):
+    non_null = [t for t in raw_type if isinstance(t, str) and t != "null"]
+    raw_type = non_null[0] if non_null else "string"
+  if not isinstance(raw_type, str) or raw_type not in ("object", "array", "string", "number", "integer", "boolean"):
+    for union_key in ("anyOf", "oneOf"):
+      branches = node.get(union_key)
+      if isinstance(branches, list):
+        for b in branches:
+          if isinstance(b, dict) and b.get("type") != "null":
+            merged = _sanitize_schema_node(b, depth + 1)
+            if "description" in out and "description" not in merged:
+              merged["description"] = out["description"]
+            return merged
+    raw_type = "object" if isinstance(node.get("properties"), dict) else "string"
+  out["type"] = raw_type
+  if isinstance(node.get("enum"), list) and node["enum"]:
+    enums = [e for e in node["enum"] if isinstance(e, (str, int, float, bool))]
+    if enums:
+      out["enum"] = enums[:64]
+  if raw_type == "array":
+    items = node.get("items")
+    out["items"] = _sanitize_schema_node(items, depth + 1) if isinstance(items, dict) else {"type": "string"}
+  elif raw_type == "object":
+    raw_props = node.get("properties")
+    if isinstance(raw_props, dict):
+      props: dict[str, Any] = {}
+      for k, v in raw_props.items():
+        if isinstance(k, str) and k:
+          props[k] = _sanitize_schema_node(v, depth + 1)
+      out["properties"] = props
+      raw_req = node.get("required")
+      if isinstance(raw_req, list):
+        req = [r for r in raw_req if isinstance(r, str) and r in props]
+        if req:
+          out["required"] = req
+  return out
+
+
+def _mcp_tool_spec(tool: dict[str, Any]) -> dict[str, Any] | None:
+  name = str(tool.get("name") or "")
+  if not name or name in BUILTIN_TOOL_NAMES or not _MCP_NAME_RE.match(name):
+    return None
+  desc = " ".join(str(tool.get("description") or f"MCP tool {name}").split())[:512]
+  raw_schema = tool.get("inputSchema")
+  sanitized = _sanitize_schema_node(raw_schema if isinstance(raw_schema, dict) else {"type": "object", "properties": {}})
+  if sanitized.get("type") != "object":
+    sanitized = {"type": "object", "properties": {}}
+  sanitized.setdefault("properties", {})
+  sanitized.setdefault("required", [])
+  return {"type": "function", "function": {"name": name, "description": desc, "parameters": sanitized}}
 
 
 STATUS_SCRIPT = r'''
@@ -1775,7 +1861,20 @@ class Tools:
   def specs(self, read_only: bool) -> list[dict[str, Any]]:
     tools = list(READ_ONLY_TOOLS if read_only else WORK_TOOLS)
     if self.rc.mcp:
-      tools += [MCP_CALL, MCP_SCHEMA] if not read_only else [MCP_CALL, MCP_SCHEMA]
+      total_mcp = sum(len(c.tools) for c in self.rc.mcp.values())
+      if 0 < total_mcp <= MCP_DIRECT_MAX_TOOLS:
+        seen_names: set[str] = set(BUILTIN_TOOL_NAMES)
+        for client in self.rc.mcp.values():
+          for t in client.tools:
+            spec = _mcp_tool_spec(t)
+            if spec is None:
+              continue
+            tname = spec["function"]["name"]
+            if tname in seen_names:
+              continue
+            seen_names.add(tname)
+            tools.append(spec)
+      tools += [MCP_CALL, MCP_SCHEMA]
     return tools
 
   async def run(self, name: str, args: dict[str, Any], read_only: bool) -> str:
@@ -1788,6 +1887,10 @@ class Tools:
         if read_only:
           return "error: this phase is read-only; do not write files"
         return await self.write(str(args.get("path") or ""), args.get("content"), bool(args.get("append")))
+      if name in ("edit_file", "edit"):
+        if read_only:
+          return "error: this phase is read-only; do not edit files"
+        return await self.edit(str(args.get("path") or ""), args.get("old_string"), args.get("new_string"))
       if name == "view_image":
         return await self.image(str(args.get("path") or ""))
       if name == "mcp_call":
@@ -1811,7 +1914,7 @@ class Tools:
     if not command.strip():
       return "error: empty command"
     try:
-      timeout = int(timeout)
+      timeout = max(1, min(600, int(timeout)))
     except (TypeError, ValueError):
       timeout = 120
     res = await self.s.exec(command, timeout)
@@ -1860,6 +1963,30 @@ class Tools:
     if not res.get("ok"):
       return f"error: write failed: {res.get('error')}"
     return f"wrote {path} ({res.get('size')} bytes)"
+
+  async def edit(self, path: str, old_string: Any, new_string: Any) -> str:
+    if not path:
+      return "error: empty path"
+    if not isinstance(old_string, str) or old_string == "":
+      return "error: old_string must be a non-empty string"
+    if not isinstance(new_string, str):
+      return "error: new_string must be a string"
+    data, res = await self.s.read_bytes(path)
+    if data is None:
+      return f"error: cannot read {path}: {res.get('error') or 'file does not exist'}"
+    if b"\x00" in data[:4096]:
+      return f"error: {path} is a binary file; edit_file only supports text files"
+    text = data.decode("utf-8", "replace")
+    count = text.count(old_string)
+    if count == 0:
+      return f"error: old_string not found in {path}; verify the exact text (including whitespace and indentation) with read_file"
+    if count > 1:
+      return f"error: old_string appears {count} times in {path}; include more surrounding context so it matches exactly once"
+    updated = text.replace(old_string, new_string, 1)
+    wres = await self.s.write_bytes(path, updated.encode("utf-8"), False)
+    if not wres.get("ok"):
+      return f"error: write failed for {path}: {wres.get('error')}"
+    return f"edited {path} (replaced 1 occurrence, {wres.get('size')} bytes)"
 
   async def image(self, path: str) -> str:
     data, res = await self.s.read_bytes(path)
@@ -2037,6 +2164,51 @@ class Agent:
   def before(until: float | None, margin: float = 0) -> bool:
     return until is None or time.monotonic() < until - margin
 
+  @staticmethod
+  def _parse_call(call: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    name = call["function"]["name"]
+    raw = call["function"].get("arguments") or "{}"
+    try:
+      args = json.loads(raw)
+      if not isinstance(args, dict):
+        args = {}
+    except ValueError:
+      args = {"command": raw} if name == "shell" else {}
+    return name, args
+
+  async def _execute_calls(self, calls: list[dict[str, Any]], read_only: bool, label: str) -> list[dict[str, Any]]:
+    """Run consecutive read-only calls concurrently (up to PARALLEL_TOOL_MAX_INFLIGHT) while keeping writes serialized and preserving exact tool_call_id order."""
+    parsed = [(call, *self._parse_call(call)) for call in calls]
+    results: list[dict[str, Any]] = []
+    sem = asyncio.Semaphore(max(1, PARALLEL_TOOL_MAX_INFLIGHT))
+
+    async def run_one(call: dict[str, Any], name: str, args: dict[str, Any]) -> dict[str, Any]:
+      async with sem:
+        res = await self.tools.run(name, args, read_only)
+      await self.s.log(f"{label} step {self.steps}: {name} {json.dumps(args)[:300]} -> {res[:200]!r}")
+      return {"role": "tool", "tool_call_id": call["id"], "content": res or "(no output)"}
+
+    i = 0
+    n = len(parsed)
+    while i < n:
+      call, name, args = parsed[i]
+      if name in READ_ONLY_PARALLEL_TOOLS:
+        j = i + 1
+        while j < n and parsed[j][1] in READ_ONLY_PARALLEL_TOOLS:
+          j += 1
+        if j - i > 1:
+          batch = await asyncio.gather(*(run_one(c, nm, ar) for c, nm, ar in parsed[i:j]))
+          results.extend(batch)
+        else:
+          results.append(await run_one(call, name, args))
+        i = j
+      else:
+        res = await self.tools.run(name, args, read_only)
+        await self.s.log(f"{label} step {self.steps}: {name} {json.dumps(args)[:300]} -> {res[:200]!r}")
+        results.append({"role": "tool", "tool_call_id": call["id"], "content": res or "(no output)"})
+        i += 1
+    return results
+
   async def run(self, messages: list[dict[str, Any]], read_only: bool, until: float | None, label: str, final: bool = False, watch: "DeliveryWatch | None" = None, phase_steps: int | None = None) -> str:
     """Tool loop until the model replies without tool calls, or time/steps run out."""
     specs = self.tools.specs(read_only)
@@ -2105,18 +2277,8 @@ class Agent:
           continue
         return last_text
       self.tools.pending_images = []
-      for call in calls:
-        name = call["function"]["name"]
-        raw = call["function"].get("arguments") or "{}"
-        try:
-          args = json.loads(raw)
-          if not isinstance(args, dict):
-            args = {}
-        except ValueError:
-          args = {"command": raw} if name == "shell" else {}
-        result = await self.tools.run(name, args, read_only)
-        await self.s.log(f"{label} step {self.steps}: {name} {json.dumps(args)[:300]} -> {result[:200]!r}")
-        messages.append({"role": "tool", "tool_call_id": call["id"], "content": result or "(no output)"})
+      tool_msgs = await self._execute_calls(calls, read_only, label)
+      messages.extend(tool_msgs)
       if self.tools.pending_images:
         messages.append({"role": "user", "content": [{"type": "text", "text": "Requested image(s):"}] + self.tools.pending_images})
         self.tools.pending_images = []
@@ -2153,7 +2315,12 @@ def context_block(session: Session, rc: Recon) -> str:
   if rc.baseline_summary:
     parts.append("## Baseline of existing candidate deliverable files at start (sha256 prefix, size, path)\n" + rc.baseline_summary)
   if rc.mcp_catalog:
-    parts.append("## Task application tools (MCP)\n" + rc.mcp_catalog + "\nCall them with mcp_call; use mcp_describe for a tool's full schema.")
+    total_mcp = sum(len(c.tools) for c in rc.mcp.values())
+    if 0 < total_mcp <= MCP_DIRECT_MAX_TOOLS:
+      mcp_hint = "\nCall them directly as tools (or with mcp_call); use mcp_describe for a tool's full schema."
+    else:
+      mcp_hint = "\nCall them with mcp_call; use mcp_describe for a tool's full schema."
+    parts.append("## Task application tools (MCP)\n" + rc.mcp_catalog + mcp_hint)
   left = session.time_left()
   if left is not None:
     parts.append(f"Time limit for this task: about {int(left // 60)} minutes remaining.")
@@ -2269,7 +2436,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       note += "Some required deliverables appear to be missing or are still unchanged shipped stubs/placeholders. Write every required deliverable to its exact path now.\n\n"
     if det_error:
       note += "Deterministic deliverable checks flagged one or more errors, unit-scale warnings, or geometry overlap warnings in the status below. You MUST fix every deterministic error and warning before finishing.\n\n"
-    work.append({"role": "user", "content": note + f"Deterministic deliverable status:\n{status}\n\nFix every gap cohesively in as few iterations as possible (batch related edits and run one comprehensive build-and-verify script per pass), re-run your checks, and make sure each deliverable is written to its required path. Then reply with your updated summary."})
+    work.append({"role": "user", "content": note + f"Deterministic deliverable status:\n{status}\n\nFix every gap cohesively in as few iterations as possible (prefer edit_file for targeted edits to existing files, batch related edits, and run one comprehensive build-and-verify script per pass), re-run your checks, and make sure each deliverable is written to its required path. Then reply with your updated summary."})
     summary = await agent.run(work, False, fix_until, f"fix{rounds}", final=True, watch=watch, phase_steps=FIX_MAX_STEPS) or summary
     if agent.last_error:
       break
@@ -2302,7 +2469,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       fix_until = None if session.deadline is None else session.deadline - 90
       work.append({"role": "user", "content": (
           "Final deterministic deliverable checks (including package hygiene) flagged errors that must be fixed before issue. "
-          "Fix every deterministic error below in as few iterations as possible, re-run the checks, and make sure each deliverable is written to its required path."
+          "Fix every deterministic error below in as few iterations as possible (prefer edit_file for targeted edits to existing files), re-run the checks, and make sure each deliverable is written to its required path."
           + (" Some required deliverables appear to be missing." if post_missing else "")
           + f"\n\nDeterministic deliverable status:\n{post}\n\nThen reply with your updated summary."
       )})
