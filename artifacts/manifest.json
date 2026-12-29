@@ -1,0 +1,108 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-12-29T08:37:16Z",
+  "harness": {
+    "name": "ple-plan-verify-v35-g35fl",
+    "model_api": "openai-compatible/gemini-3.5-flash-lite",
+    "tree": "6614bbbab21d378462a053709c6bce60bc96d5530d2a26409085cb24fce0fac8",
+    "files": {
+      ".gitignore": "100644 ad38ba78c7d120c4572291fa96793ee310da6286",
+      "LICENSE": "100644 261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+      "README.md": "100644 36f65479bb24418df9af7b699a60f7a6c051a268",
+      "harness.py": "100644 292b35c683b2adf0387f336827aa4d99311a4591",
+      "protocol.py": "100644 615f9694712af2d65d1e069f6f2e6d4155adf978",
+      "requirements.txt": "100644 e30b19acbf0408e1faabab49bc7ff8de6113a1cd",
+      "serve.py": "100644 0eb04ff9aea4db134c2cd26b4b55c8015bd7d6be",
+      "submission.yaml": "100644 0f93129e9ace360391e5184de77ad1ce2f82d716"
+    },
+    "commit": "2f6103e931e463667b546dcb8a38054e8fdb8be2",
+    "dirty": true
+  },
+  "tasks": {
+    "data-center-site-model": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "live-v3-dcsm-g35fl",
+      "trial": "data-center-site-model__mQH2MFc",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "860c51fe8b61ddd9c924eaef05a0c0073a607883cbe594acebd4a7983b5ccff1",
+      "files": {
+        "app/files/frontier__DCBim__p6_002/submission/model.ifc": "d3963f73f99c74f83d101d892fd2033ff0f756c1"
+      },
+      "final_message": "eec50d1fdba9f087457c7536ae19c968eb400c4b",
+      "deleted": [],
+      "skipped": []
+    },
+    "foundation-strategy": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "live-v32-foundation-strategy-g31fl",
+      "trial": "foundation-strategy__UJYo9wS",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "400f704e1b794f7db1656385b4c54b215356de6343c5e55bedaab5094f43c673",
+      "files": {
+        "filesystem/dc_structural__foundation_strategy__blind/output/submission.zip": "fa4440d4bf749e0015ad80a242533c4da678e461"
+      },
+      "final_message": "63983a1afe9cf0c103319aebcf5c9e485ddbaaa4",
+      "deleted": [],
+      "skipped": []
+    },
+    "frame-extension-method": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "live-v33-frame-extension-method-g31fl",
+      "trial": "frame-extension-method__JV9u2rL",
+      "ended": "ok",
+      "reward": 0.1243,
+      "tree": "a88249c46744b9bb8b2b54949d9f18b5f887f0036f89f0c676e930e958da34d4",
+      "files": {
+        "filesystem/field_eng__constructability_4d__blind/output/submission.zip": "3770ddd9c086bda656a6bb2369f0ad1f431d8c28"
+      },
+      "final_message": "4de327efca141b9a77ee86045e1df4241f86bc05",
+      "deleted": [],
+      "skipped": []
+    },
+    "roof-deck-design": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "live-v33-roof-deck-design-g31fl",
+      "trial": "roof-deck-design__xeGnt83",
+      "ended": "ok",
+      "reward": 0.042857,
+      "tree": "a88249c46744b9bb8b2b54949d9f18b5f887f0036f89f0c676e930e958da34d4",
+      "files": {
+        "filesystem/final_batch4__structural_task7_roof_deck_design__blind/output/submission.zip": "1795024d2ef7465d8812b46f73f04b8bc8b85193"
+      },
+      "final_message": "6bf61bbbdd9806648bc97c235dc0373368f308d9",
+      "deleted": [],
+      "skipped": []
+    },
+    "data-hall-mep-routing": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "live-v35-data-hall-mep-routing-g31fl",
+      "trial": "data-hall-mep-routing__NpSD6TR",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "5994bdc2862571be5695db802ab1aab03a19b113ce2a16f00bbcf869f68da3ee",
+      "files": {
+        "app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py": "80f3d638410e6715bbc9cb74cfd868d6dafc08a8"
+      },
+      "final_message": "efbc90fd5af3e941cd3753a814a691f611e83a6c",
+      "deleted": [],
+      "skipped": []
+    },
+    "mv-conveyance-study": {
+      "run": "live-v35-mv-conveyance-study-g35fl-full",
+      "trial": "mv-conveyance-study__RraM5Jv",
+      "ended": "ok",
+      "reward": 0.096832,
+      "tree": "6614bbbab21d378462a053709c6bce60bc96d5530d2a26409085cb24fce0fac8",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip": "9eca852a687fa4cec9a4a05c263150b09874c422"
+      },
+      "final_message": "0ff1ce04c01152278be8a5a2a33a969851280daa",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}
