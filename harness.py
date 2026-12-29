@@ -2,6 +2,12 @@
 
 Flow for each task:
 
+v3.6 adds: deterministic IFC REPRESENTATION ERROR check (IfcShapeRepresentation
+RepresentationType vs Items consistency using ifcopenshell), deterministic
+IFC EMPTY GEOMETRY ERROR check (catches stub/0-geometry IFC files), and
+deterministic FORMULA ERROR check (Excel #REF!/#DIV/0!/#VALUE!/#NAME?/#N/A/#NUM!
+in .xlsx formulas, cached values, and .csv/.tsv), all wired into DET_ERROR_TOKENS.
+
 v3.5 adds: frontier-model step caps (25/220/35/60), cache-preserving context &
 output budgets (1.8M chars / 65536 output / 24k tool clip), targeted edit_file
 tool, native MCP tool exposure (<=40 tools with schema sanitization), parallel
@@ -151,7 +157,7 @@ Check against the task instruction and the governing documents:
 - Every hard safety/feasibility/code constraint is satisfied; flag violations precisely.
 
 Verify independently and by execution. Do not trust the worker's own checker or summary:
-1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, ZERO-BYTE FILE ERROR, CORRUPT FILE ERROR, HEADER-ONLY SHEET ERROR, IFC EXPRESS ERROR, SYNTAX ERROR, UNIT SCALE WARNING, or IFC OVERLAP WARNING is present.
+1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, ZERO-BYTE FILE ERROR, CORRUPT FILE ERROR, HEADER-ONLY SHEET ERROR, FORMULA ERROR, IFC EXPRESS ERROR, IFC REPRESENTATION ERROR, IFC EMPTY GEOMETRY ERROR, SYNTAX ERROR, UNIT SCALE WARNING, or IFC OVERLAP WARNING is present.
 2. Task-provided validators / oracles: if the workspace ships a validator, verifier, or oracle client script, run it independently against the deliverable during review and confirm every check passes.
 3. Anti-self-deception: NEVER trust a self-written checker's "0 errors", "0 clashes", or "PASS" printout without reading the checker script's code to confirm no checks are hardcoded, stubbed, skipped, or returning constant zeros. Always verify physical coordinate ranges, bounding boxes, and unit consistency directly on the generated deliverable file itself.
 4. Script deliverables: run each script exactly as the task's CLI contract specifies (same arguments, working directory and inputs), then open and inspect the artifact it generates.
@@ -703,7 +709,8 @@ import os, sys, json, re, zipfile, csv, io
 paths = json.loads(sys.argv[1])
 roots = [os.path.realpath(r) for r in sys.argv[2:] if os.path.isdir(r)]
 TOK = re.compile(r"^(TBD|TODO|NaN|XXX+|\?\?\?|PLACEHOLDER|<[^>]*>|FILL[_ ]?IN)$", re.I)
-NA = re.compile(r"^(N/A|NA|#N/A|null|none|-)$", re.I)
+XL_ERR = re.compile(r"^#(REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!|NULL!|CALC!|SPILL!)$", re.I)
+NA = re.compile(r"^(N/A|NA|null|none|-)$", re.I)
 NUM = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*[%a-zA-Z/°]*$")
 issues = []
 
@@ -719,17 +726,24 @@ def scan_rows(label, rows):
     for c in range(width):
         vals = [r[c] for r in rows[1:] if c < len(r) and str(r[c]).strip() != ""]
         numeric_col.append(bool(vals) and sum(numlike(v) for v in vals) >= 0.6 * len(vals))
+    xl_errs = []
     for ri, r in enumerate(rows):
         for c, v in enumerate(r):
             s = str(v).strip()
             if not s:
                 continue
-            if TOK.match(s):
+            if XL_ERR.match(s):
+                xl_errs.append("%r at R%dC%d" % (s, ri + 1, c + 1))
+            elif TOK.match(s):
                 issues.append("%s: placeholder %r at row %d col %d" % (label, s, ri + 1, c + 1))
             elif NA.match(s) and numeric_col[c]:
                 issues.append("%s: %r in numeric column at row %d col %d" % (label, s, ri + 1, c + 1))
             if len(issues) > 60:
-                return
+                break
+        if len(issues) > 60:
+            break
+    if xl_errs:
+        issues.append("FORMULA ERROR: %s: %d Excel error cell(s) (%s)" % (label, len(xl_errs), ", ".join(xl_errs[:5])))
 
 def scan_json(label, obj, path="$"):
     if isinstance(obj, dict):
@@ -880,6 +894,89 @@ def _name_missing(tok):
         return t[1:-1].replace("''", "'").strip() == ""
     return False
 
+
+_IFC_REP_ALLOWED = {
+    "SweptSolid": ("IfcSweptAreaSolid", "IfcSweptDiskSolid"),
+    "CSG": ("IfcBooleanResult", "IfcCsgSolid", "IfcCsgPrimitive3D"),
+    "Clipping": ("IfcBooleanResult", "IfcBooleanClippingResult"),
+    "Brep": ("IfcFacetedBrep",),
+    "AdvancedBrep": ("IfcAdvancedBrep",),
+    "Tessellation": ("IfcTessellatedItem",),
+    "SurfaceModel": ("IfcFaceBasedSurfaceModel", "IfcShellBasedSurfaceModel"),
+    "BoundingBox": ("IfcBoundingBox",),
+    "MappedRepresentation": ("IfcMappedItem",),
+    "Curve2D": ("IfcCurve",),
+    "Curve3D": ("IfcCurve",),
+    "Curve": ("IfcCurve",),
+    "GeometricCurveSet": ("IfcGeometricCurveSet", "IfcGeometricSet", "IfcCurve", "IfcPoint"),
+    "GeometricSet": ("IfcGeometricSet", "IfcCurve", "IfcPoint", "IfcSurface"),
+    "Point": ("IfcPoint",),
+    "PointCloud": ("IfcCartesianPointList",),
+    "SectionedSpine": ("IfcSectionedSpine",),
+    "SolidModel": ("IfcSolidModel",),
+}
+
+def _suggest_ifc_rep_type(it):
+    if not hasattr(it, "is_a"):
+        return "valid IFC geometry entity"
+    if it.is_a("IfcBooleanClippingResult"):
+        return "'Clipping' or 'CSG'"
+    if it.is_a("IfcBooleanResult") or it.is_a("IfcCsgSolid") or it.is_a("IfcCsgPrimitive3D"):
+        return "'CSG'"
+    if it.is_a("IfcSweptAreaSolid") or it.is_a("IfcSweptDiskSolid"):
+        return "'SweptSolid'"
+    if it.is_a("IfcFacetedBrep"):
+        return "'Brep'"
+    if it.is_a("IfcAdvancedBrep"):
+        return "'AdvancedBrep'"
+    if it.is_a("IfcTessellatedItem"):
+        return "'Tessellation'"
+    if it.is_a("IfcFaceBasedSurfaceModel") or it.is_a("IfcShellBasedSurfaceModel"):
+        return "'SurfaceModel'"
+    if it.is_a("IfcBoundingBox"):
+        return "'BoundingBox'"
+    if it.is_a("IfcMappedItem"):
+        return "'MappedRepresentation'"
+    if it.is_a("IfcCurve"):
+        return "'Curve3D'/'Curve2D'"
+    return "matching IFC RepresentationType"
+
+def _check_ifc_representations(label, model):
+    mismatches = []
+    reps = list(model.by_type("IfcShapeRepresentation"))
+    non_empty_reps = 0
+    for rep in reps:
+        rt = getattr(rep, "RepresentationType", None)
+        raw_items = getattr(rep, "Items", None) or ()
+        if raw_items:
+            non_empty_reps += 1
+        rid = rep.id() if hasattr(rep, "id") else 0
+        if raw_items and (rt is None or str(rt).strip() == ""):
+            mismatches.append("#%d missing RepresentationType" % rid)
+            continue
+        allowed = _IFC_REP_ALLOWED.get(rt)
+        for it in raw_items:
+            if not hasattr(it, "is_a"):
+                mismatches.append("#%d RepresentationType=%r has non-entity item %r" % (rid, rt, it))
+                continue
+            if allowed is not None and not any(it.is_a(cls) for cls in allowed):
+                mismatches.append(
+                    "#%d RepresentationType=%r has %s (expected %s)"
+                    % (rid, rt, it.is_a(), _suggest_ifc_rep_type(it))
+                )
+    if mismatches:
+        issues.append(
+            "IFC REPRESENTATION ERROR: %s: %d IfcShapeRepresentation mismatch(es) (e.g. %s)"
+            % (label, len(mismatches), " | ".join(mismatches[:3]))
+        )
+    prods_with_geom = [p for p in model.by_type("IfcProduct") if getattr(p, "Representation", None) is not None]
+    if non_empty_reps == 0 or len(prods_with_geom) == 0:
+        issues.append(
+            "IFC EMPTY GEOMETRY ERROR: %s: IFC contains %d non-empty IfcShapeRepresentation(s) and %d IfcProduct(s) with geometry (stub/empty model)"
+            % (label, non_empty_reps, len(prods_with_geom))
+        )
+    return bool(mismatches)
+
 def _check_ifc_express(label, data):
     text = data.decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else str(data)
     missing_name = False
@@ -910,9 +1007,17 @@ def _check_ifc_express(label, data):
             args = _split_step_args_h(argstr)
             if len(args) < 3 or _name_missing(args[2]):
                 missing_name = True
+        up_text = text.upper()
+        if "IFCSHAPEREPRESENTATION(" not in up_text and "IFCSHAPEREPRESENTATION (" not in up_text:
+            issues.append("IFC EMPTY GEOMETRY ERROR: %s: IFC contains 0 IfcShapeRepresentation entities (stub/empty model)" % label)
     if missing_name:
         issues.append("IFC EXPRESS ERROR: %s: IfcProject missing required Name" % label)
     if model is not None:
+        rep_err_emitted = False
+        try:
+            rep_err_emitted = _check_ifc_representations(label, model)
+        except Exception:
+            pass
         try:
             import ifcopenshell.validate as _iv
             logger = _iv.json_logger()
@@ -921,12 +1026,15 @@ def _check_ifc_express(label, data):
             try:
                 _iv.validate(model, logger, express_rules=True)
                 allt = list(getattr(logger, "statements", None) or [])
-                # WHERE-rule violations that the grader enforces on IfcProject (e.g. exists(self.Name))
+                # High-signal WHERE-rule violations enforced by graders
                 for st in allt[len(stmts):]:
                     msg = str(st.get("message") if isinstance(st, dict) else st)
                     if "IfcProject" in msg and "exists(self.Name)" in msg and not missing_name:
                         issues.append("IFC EXPRESS ERROR: %s: IfcProject missing required Name" % label)
                         missing_name = True
+                    elif "IfcShapeRepresentationTypes" in msg and not rep_err_emitted:
+                        issues.append("IFC REPRESENTATION ERROR: %s: %s" % (label, " ".join(msg.split())[:160]))
+                        rep_err_emitted = True
             except Exception:
                 pass
             if stmts:
@@ -999,6 +1107,24 @@ def scan_file(label, name, data):
                     _check_header_only_sheets(label, sheet_rows)
                 if len(wb.worksheets) >= 2 and numeric_cells >= 15 and formula_cells == 0:
                     issues.append("SPREADSHEET WARNING: %s has 0 Excel formulas across %d numeric cells — verify whether live formulas are required" % (label, numeric_cells))
+                try:
+                    wb_val = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
+                    cached_errs = []
+                    for ws_v in wb_val.worksheets:
+                        for ri, r in enumerate(ws_v.iter_rows(values_only=True)):
+                            if ri >= 5000:
+                                break
+                            for ci, v in enumerate(r):
+                                if isinstance(v, str) and XL_ERR.match(v.strip()):
+                                    cached_errs.append("%s!R%dC%d=%r" % (ws_v.title, ri + 1, ci + 1, v.strip()))
+                                    if len(cached_errs) >= 10:
+                                        break
+                            if len(cached_errs) >= 10:
+                                break
+                    if cached_errs:
+                        issues.append("FORMULA ERROR: %s: %d cached Excel error cell(s) (%s)" % (label, len(cached_errs), ", ".join(cached_errs[:5])))
+                except Exception:
+                    pass
             except ImportError:
                 try:
                     z = zipfile.ZipFile(io.BytesIO(data))
@@ -2327,7 +2453,7 @@ def context_block(session: Session, rc: Recon) -> str:
   return "\n\n".join(parts)
 
 
-DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "IFC EXPRESS ERROR:", "CORRUPT ", "py_compile: FAIL")
+DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CORRUPT ", "py_compile: FAIL")
 
 
 async def solve(session: Session) -> str:
@@ -2417,7 +2543,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       verdict = f"REVIEW_ERROR: {review_err}"
     first = verdict.strip().splitlines()[0].strip("*_ .#").upper() if verdict.strip() else ""
     missing = "MISSING:" in status or "no deliverable files found" in status or not delivered
-    det_error = any(tok in status for tok in ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "IFC EXPRESS ERROR:", "CORRUPT ", "py_compile: FAIL"))
+    det_error = any(tok in status for tok in DET_ERROR_TOKENS)
     await session.log(f"review {rounds}: {verdict[:1200]}")
     if review_err:
       if not missing and not det_error:
