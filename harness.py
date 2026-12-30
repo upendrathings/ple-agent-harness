@@ -2,6 +2,13 @@
 
 Flow for each task:
 
+v3.9 adds: dynamic native MCP tool-set projection for >40-tool servers (top-N
+task-relevant tools by TF-IDF overlap with the task prompt are bound natively
+with sanitized schemas; mcp_bind_tools binds more mid-run, capped at 40 native
+MCP tools), and an anti-confirmation-bias reviewer that inspects the original
+prompt, raw deliverables, hygiene report and /tmp/ple_verify_all.py first and
+audits the contract script's coverage of the prompt's hard constraints.
+
 v3.8 adds: explicit OOM (exit 137 / SIGKILL) diagnostic hint in shell tool,
 configurable long-thinking stream idle timeout (STREAM_IDLE_TIMEOUT, default
 900s) alongside wall-clock REQUEST_TIMEOUT, deep-merged verbatim preservation
@@ -69,6 +76,7 @@ import base64
 from datetime import datetime, timezone
 import email.utils
 import json
+import math
 import os
 import re
 import shlex
@@ -117,6 +125,8 @@ WRAP_UP_SEC = _env_float("PLE_WRAP_UP_SEC", 150)
 REQUEST_TIMEOUT = _env_float("PLE_REQUEST_TIMEOUT", 1700)
 STREAM_IDLE_TIMEOUT = _env_float("PLE_STREAM_IDLE_TIMEOUT", 900)
 PROMPT_TOKEN_COMPACT_THRESHOLD = _env_int("PLE_PROMPT_TOKEN_COMPACT_THRESHOLD", 820_000)
+MCP_PROJECT_TOP_N = _env_int("PLE_MCP_PROJECT_TOP_N", 30)
+MCP_NATIVE_CAP = _env_int("PLE_MCP_NATIVE_CAP", 40)
 CONTRACT_VERIFY_PATH = "/tmp/ple_verify_all.py"
 CONTRACT_VERIFY_TIMEOUT = _env_int("PLE_CONTRACT_VERIFY_TIMEOUT", 60)
 IMAGE_MAX_BYTES = 4_500_000
@@ -170,6 +180,9 @@ Your plan (plain text, under ~900 words) must state:
 
 REVIEWER = """You are an independent senior reviewer checking another engineer's deliverables before issue. Project files are read-only for you: do not modify or delete them. You may run checks and write your own scratch scripts and outputs under /tmp.
 
+Anti-confirmation-bias procedure: treat the worker's final summary as untrusted claims, not evidence. BEFORE forming any verdict, inspect in this order: (a) the original task prompt (# Task) and its exact requirements; (b) the raw deliverables on disk, opened and parsed yourself; (c) the deterministic hygiene report (deliverable status); (d) /tmp/ple_verify_all.py if it exists. Only then compare against the worker's summary, and treat any claim in it that you did not verify yourself as unverified.
+Contract-script audit: if /tmp/ple_verify_all.py exists, read its code and audit whether it actually covers every hard constraint stated in the prompt (units and unit conversions, tolerances, conservation laws and balance checks, schema/register completeness, exact paths and formats). Run it yourself. A missing, weak, hardcoded, or partial assertion for any prompt hard constraint is a FAIL item for the Fix stage, even if the script exits 0; name the uncovered constraint precisely. If the hygiene report shows CONTRACT VERIFICATION ERROR, that is a FAIL item.
+
 Check against the task instruction and the governing documents:
 - Every required deliverable exists at the exact required path, opens cleanly, and uses the required format/template with all required sections, sheets or files. An unchanged shipped stub, placeholder (.keep), or empty template is NOT a deliverable.
 - Values, units, signs, dates, identifiers and references are correct and consistent with the sources; recompute key numbers yourself with Python.
@@ -178,6 +191,7 @@ Check against the task instruction and the governing documents:
 - Every hard safety/feasibility/code constraint is satisfied; flag violations precisely.
 
 Verify independently and by execution. Do not trust the worker's own checker or summary:
+0. Contract verification: if the deterministic status contains CONTRACT VERIFICATION ERROR (from /tmp/ple_verify_all.py), NEVER reply PASS; report the failing assertions as fix items.
 1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, ZERO-BYTE FILE ERROR, CORRUPT FILE ERROR, HEADER-ONLY SHEET ERROR, FORMULA ERROR, IFC EXPRESS ERROR, IFC REPRESENTATION ERROR, IFC EMPTY GEOMETRY ERROR, SYNTAX ERROR, UNIT SCALE WARNING, or IFC OVERLAP WARNING is present.
 2. Task-provided validators / oracles: if the workspace ships a validator, verifier, or oracle client script, run it independently against the deliverable during review and confirm every check passes.
 3. Anti-self-deception: NEVER trust a self-written checker's "0 errors", "0 clashes", or "PASS" printout without reading the checker script's code to confirm no checks are hardcoded, stubbed, skipped, or returning constant zeros. Always verify physical coordinate ranges, bounding boxes, and unit consistency directly on the generated deliverable file itself.
@@ -1492,7 +1506,7 @@ READ_ONLY_TOOLS = [SHELL, READ, IMAGE, STATUS]
 
 BUILTIN_TOOL_NAMES = frozenset({
     "shell", "read_file", "read", "write_file", "write", "edit_file", "edit",
-    "list_files", "view_image", "deliverable_status", "mcp_call", "mcp_describe",
+    "list_files", "view_image", "deliverable_status", "mcp_call", "mcp_describe", "mcp_bind_tools",
 })
 READ_ONLY_PARALLEL_TOOLS = frozenset({"read_file", "read", "list_files", "mcp_describe"})
 _MCP_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -2126,17 +2140,175 @@ async def run_contract_verifier(session: Session) -> str | None:
   return f"CONTRACT VERIFICATION PASS: {path} exited 0" + (f"\n{clip(out, 1000)}" if out else "")
 
 
+MCP_BIND = fn(
+    "mcp_bind_tools",
+    "Bind additional MCP application tools natively (full schemas, callable directly by name) for the rest of this run. Use it when a needed MCP tool is only reachable via mcp_call. At most 40 MCP tools are bound natively; the least recently used bound tools are evicted if needed.",
+    {"names": {"type": "array", "items": {"type": "string"}, "description": "MCP tool names to bind natively"}},
+    ["names"],
+)
+_MCP_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_MCP_STOP = frozenset(
+    "the a an and or of to in for on with by is are be as at from that this it its into your you all any each "
+    "must shall should will can may not no if then than so do does use using used file files".split()
+)
+
+
+def _mcp_tokens(text: str) -> list[str]:
+  text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text or "")
+  out = []
+  for tok in _MCP_TOKEN_RE.findall(text.lower()):
+    if len(tok) < 2 or tok in _MCP_STOP:
+      continue
+    if len(tok) > 4 and tok.endswith("s") and not tok.endswith("ss"):
+      tok = tok[:-1]
+    out.append(tok)
+  return out
+
+
+def _mcp_param_names(schema: Any, depth: int = 0) -> list[str]:
+  names: list[str] = []
+  if not isinstance(schema, dict) or depth > 4:
+    return names
+  props = schema.get("properties")
+  if isinstance(props, dict):
+    for k, v in props.items():
+      names.append(str(k))
+      names.extend(_mcp_param_names(v, depth + 1))
+  if isinstance(schema.get("items"), dict):
+    names.extend(_mcp_param_names(schema["items"], depth + 1))
+  return names
+
+
+def _mcp_relevance_rank(prompt: str, entries: list[tuple[str, dict[str, Any]]]) -> list[str]:
+  """Rank MCP tool names by TF-IDF cosine overlap with the task prompt (deterministic; ties keep discovery order)."""
+  docs: list[list[str]] = []
+  for name, tool in entries:
+    docs.append(_mcp_tokens(name) * 3 + _mcp_tokens(str(tool.get("description") or "")) + _mcp_tokens(" ".join(_mcp_param_names(tool.get("inputSchema")))))
+  n = len(docs)
+  df: dict[str, int] = {}
+  for d in docs:
+    for t in set(d):
+      df[t] = df.get(t, 0) + 1
+  idf = {t: math.log((n + 1) / (c + 0.5)) for t, c in df.items()}
+  q: dict[str, int] = {}
+  for t in _mcp_tokens(prompt):
+    q[t] = q.get(t, 0) + 1
+  scored = []
+  for i, ((name, _), d) in enumerate(zip(entries, docs)):
+    tf: dict[str, int] = {}
+    for t in d:
+      tf[t] = tf.get(t, 0) + 1
+    vec = {t: (1 + math.log(c)) * idf.get(t, 0.0) for t, c in tf.items()}
+    norm = math.sqrt(sum(v * v for v in vec.values())) or 1.0
+    score = sum(vec[t] * (1 + math.log(c)) for t, c in q.items() if t in vec) / norm
+    scored.append((-score, i, name))
+  scored.sort()
+  return [name for _, _, name in scored]
+
+
 class Tools:
   def __init__(self, session: Session, rc: Recon):
     self.s = session
     self.rc = rc
     self.pending_images: list[dict[str, Any]] = []
+    self.mcp_native: dict[str, dict[str, Any]] = {}  # eligible name -> spec (projected mode only)
+    self.mcp_bound: list[str] = []  # bound native MCP names, bind order
+    self.mcp_last_used: dict[str, int] = {}
+    self.mcp_tick = 0
+    self.mcp_projected = False
+    self._init_projection()
+
+  def _init_projection(self) -> None:
+    if not self.rc.mcp:
+      return
+    total_mcp = sum(len(c.tools) for c in self.rc.mcp.values())
+    if not total_mcp > MCP_DIRECT_MAX_TOOLS:
+      return
+    entries: list[tuple[str, dict[str, Any]]] = []
+    seen: set[str] = set(BUILTIN_TOOL_NAMES) | {"mcp_bind_tools"}
+    for client in self.rc.mcp.values():
+      for t in client.tools:
+        spec = _mcp_tool_spec(t)
+        if spec is None or spec["function"]["name"] in seen:
+          continue
+        seen.add(spec["function"]["name"])
+        self.mcp_native[spec["function"]["name"]] = spec
+        entries.append((spec["function"]["name"], t))
+    if not entries:
+      return
+    self.mcp_projected = True
+    top_n = max(0, min(MCP_PROJECT_TOP_N, self._native_cap()))
+    ranked = _mcp_relevance_rank(str(getattr(self.s, "instruction", "") or ""), entries)
+    for name in ranked[:top_n]:
+      self._bind_one(name)
+
+  @staticmethod
+  def _native_cap() -> int:
+    return max(1, min(MCP_NATIVE_CAP, MCP_DIRECT_MAX_TOOLS))
+
+  def _bind_one(self, name: str) -> None:
+    self.mcp_tick += 1
+    self.mcp_bound.append(name)
+    self.mcp_last_used[name] = self.mcp_tick
+
+  def mcp_bind_tools(self, args: dict[str, Any]) -> str:
+    if not self.mcp_projected:
+      return "error: mcp_bind_tools is only available when the MCP servers expose more than " + str(MCP_DIRECT_MAX_TOOLS) + " tools; otherwise MCP tools are already native or called via mcp_call"
+    raw = args.get("names")
+    if isinstance(raw, str):
+      try:
+        parsed = json.loads(raw)
+        raw = parsed if isinstance(parsed, list) else [x.strip() for x in raw.split(",")]
+      except ValueError:
+        raw = [x.strip() for x in raw.split(",")]
+    if not isinstance(raw, list):
+      return "error: 'names' must be a list of MCP tool names"
+    names = [str(x).strip() for x in raw if isinstance(x, (str, int)) and str(x).strip()]
+    if not names:
+      return "error: 'names' must contain at least one MCP tool name"
+    cap = self._native_cap()
+    bound, already, unknown, evicted, refused = [], [], [], [], []
+    requested = set(names)
+    for name in names:
+      if name not in self.mcp_native:
+        unknown.append(name)
+        continue
+      if name in self.mcp_bound:
+        self.mcp_tick += 1
+        self.mcp_last_used[name] = self.mcp_tick
+        already.append(name)
+        continue
+      if len(self.mcp_bound) >= cap:
+        victims = [b for b in self.mcp_bound if b not in requested]
+        if not victims:
+          refused.append(name)
+          continue
+        victim = min(victims, key=lambda b: (self.mcp_last_used.get(b, 0), self.mcp_bound.index(b)))
+        self.mcp_bound.remove(victim)
+        self.mcp_last_used.pop(victim, None)
+        evicted.append(victim)
+      self._bind_one(name)
+      bound.append(name)
+    parts = [f"bound natively: {bound or 'none'}"]
+    if already:
+      parts.append(f"already bound: {already}")
+    if evicted:
+      parts.append(f"evicted (least recently used): {evicted}")
+    if refused:
+      parts.append(f"not bound (cap {cap} reached): {refused}")
+    if unknown:
+      parts.append(f"unknown MCP tool names: {unknown} (use mcp_describe / the MCP catalogue for exact names)")
+    parts.append(f"currently native MCP tools ({len(self.mcp_bound)}/{cap}): {sorted(self.mcp_bound)}")
+    return "; ".join(parts)
 
   def specs(self, read_only: bool) -> list[dict[str, Any]]:
     tools = list(READ_ONLY_TOOLS if read_only else WORK_TOOLS)
     if self.rc.mcp:
       total_mcp = sum(len(c.tools) for c in self.rc.mcp.values())
-      if 0 < total_mcp <= MCP_DIRECT_MAX_TOOLS:
+      if self.mcp_projected:
+        tools += [self.mcp_native[n] for n in sorted(self.mcp_bound)]
+        tools += [MCP_CALL, MCP_SCHEMA, MCP_BIND]
+      elif 0 < total_mcp <= MCP_DIRECT_MAX_TOOLS:
         seen_names: set[str] = set(BUILTIN_TOOL_NAMES)
         for client in self.rc.mcp.values():
           for t in client.tools:
@@ -2148,7 +2320,9 @@ class Tools:
               continue
             seen_names.add(tname)
             tools.append(spec)
-      tools += [MCP_CALL, MCP_SCHEMA]
+        tools += [MCP_CALL, MCP_SCHEMA]
+      else:
+        tools += [MCP_CALL, MCP_SCHEMA]
     return tools
 
   async def run(self, name: str, args: dict[str, Any], read_only: bool) -> str:
@@ -2186,12 +2360,17 @@ class Tools:
         return await self.mcp_call(args)
       if name == "mcp_describe":
         return self.mcp_describe(args)
+      if name == "mcp_bind_tools":
+        return self.mcp_bind_tools(args)
       if name == "deliverable_status":
         base = await deliverable_status(self.s, self.rc)
         report, _ = await delivery_report(self.s, self.rc)
         return base + "\n" + report
       for client in self.rc.mcp.values():
         if any(t.get("name") == name for t in client.tools):
+          if name in self.mcp_bound:
+            self.mcp_tick += 1
+            self.mcp_last_used[name] = self.mcp_tick
           return clip(await client.call(name, args), TOOL_RESULT_CHARS)
       return f"error: unknown tool {name}"
     except Cancelled:
@@ -2663,6 +2842,8 @@ class Agent:
         )
         await self.s.log(f"{label}: loop detected (identical tool-call streak={dup_streak})")
       messages.extend(tool_msgs)
+      if getattr(self.tools, "mcp_projected", False):
+        specs = self.tools.specs(read_only)
       if self.tools.pending_images:
         messages.append({"role": "user", "content": [{"type": "text", "text": "Requested image(s):"}] + self.tools.pending_images})
         self.tools.pending_images = []
@@ -2706,12 +2887,25 @@ def context_block(session: Session, rc: Recon) -> str:
     if 0 < total_mcp <= MCP_DIRECT_MAX_TOOLS:
       mcp_hint = "\nCall them directly as tools (or with mcp_call); use mcp_describe for a tool's full schema."
     else:
-      mcp_hint = "\nCall them with mcp_call; use mcp_describe for a tool's full schema."
+      mcp_hint = (
+          "\nThe most task-relevant of these tools are exposed directly as native tools (full schemas); call them directly. "
+          "Any other tool can be called with mcp_call (use mcp_describe for its full schema), or bound natively for the rest of the run with mcp_bind_tools(names=[...])."
+      )
     parts.append("## Task application tools (MCP)\n" + rc.mcp_catalog + mcp_hint)
   left = session.time_left()
   if left is not None:
     parts.append(f"Time limit for this task: about {int(left // 60)} minutes remaining.")
   return "\n\n".join(parts)
+
+
+def _postfix_failure_summary(label: str, status: str) -> str:
+  """Explicitly surface contract-verification and deterministic hygiene failures after Fix."""
+  hits = [tok for tok in DET_ERROR_TOKENS if tok in status]
+  lines = [ln.strip() for ln in status.splitlines() if "CONTRACT VERIFICATION ERROR" in ln or any(tok in ln for tok in DET_ERROR_TOKENS)]
+  if not hits:
+    return f"{label}: PASS (no CONTRACT VERIFICATION ERROR or deterministic error tokens)"
+  detail = " | ".join(dict.fromkeys(lines))
+  return f"{label}: FAILURE surfaced: tokens={hits}; " + clip(detail, 1500)
 
 
 DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:", "CORRUPT ", "py_compile: FAIL")
@@ -2797,6 +2991,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
         {"role": "user", "content": (
             f"# Task\n{task}\n\n{ctx}\n\n# Engineer's final summary\n{summary}"
             f"\n\n# Deterministic deliverable status (including baseline comparison and package hygiene)\n{status}"
+            "\n\n# Review procedure: the engineer's summary above is an untrusted claim. First inspect the original task, the raw deliverables on disk, the deterministic status, and /tmp/ple_verify_all.py (if present: audit whether it covers every hard constraint in the task)."
             + (
                 "\n\n# Task application tools are available: read the applications back with the MCP tools and confirm "
                 "every required side effect happened, and that each named deliverable file exists at its exact path and opens."
@@ -2850,6 +3045,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
         f"post-fix hygiene (fix rounds used={rounds}/{MAX_FIX_ROUNDS}): det_error={post_det} (before={prev_det}); "
         f"delivered={post_delivered}; status: {post[:1500]}"
     )
+    await session.log(_postfix_failure_summary("post-fix hygiene", post))
     status, delivered = post, post_delivered
     left = session.time_left()
     if (
@@ -2871,6 +3067,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       rep_report, delivered = await delivery_report(session, rc)
       status = rep_status + "\n" + rep_report
       await session.log(f"after post-fix repair: det_error={any(tok in status for tok in DET_ERROR_TOKENS)}; status: {status[:1500]}")
+      await session.log(_postfix_failure_summary("after post-fix repair", status))
   except Cancelled:
     raise
   except Exception as exc:
