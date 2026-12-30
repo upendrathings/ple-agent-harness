@@ -2,6 +2,13 @@
 
 Flow for each task:
 
+v3.7 adds: fault-tolerant model streaming & JSON parsing (wall-clock stream
+deadline enforcement, RFC 7231 HTTP-date Retry-After, retryable empty-choices
+and malformed-200-JSON handling, multi-stage context-length recovery including
+HTTP 413/422), strict tool-call JSON & argument-type validation (no raw-JSON
+shell execution), consecutive identical tool-call loop detection/breaking, and
+defensive recon/status guards.
+
 v3.6 adds: deterministic IFC REPRESENTATION ERROR check (IfcShapeRepresentation
 RepresentationType vs Items consistency using ifcopenshell), deterministic
 IFC EMPTY GEOMETRY ERROR check (catches stub/0-geometry IFC files), and
@@ -51,6 +58,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from datetime import datetime, timezone
+import email.utils
 import json
 import os
 import re
@@ -264,8 +273,12 @@ class Model:
   @staticmethod
   def _parse_json_reply(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-    choices = data.get("choices") or []
-    choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+      err = ModelError("empty choices in model response")
+      err.retryable = True
+      raise err
+    choice = choices[0]
     msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
     c = msg.get("content")
     if isinstance(c, str):
@@ -278,7 +291,9 @@ class Model:
     for i, tc in enumerate(msg.get("tool_calls") or []):
       if not isinstance(tc, dict):
         continue
-      f = tc.get("function") or {}
+      f = tc.get("function")
+      if not isinstance(f, dict):
+        continue
       name = f.get("name") or ""
       if not name:
         continue
@@ -314,7 +329,11 @@ class Model:
     headers = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
     timeout = REQUEST_TIMEOUT
     if deadline is not None:
-      timeout = max(30.0, min(timeout, deadline - time.monotonic() + 60))
+      remaining = deadline - time.monotonic()
+      if remaining <= 1.0:
+        raise ModelError("phase deadline reached")
+      timeout = max(5.0, min(timeout, remaining))
+    stream_end = time.monotonic() + timeout
     content: list[str] = []
     calls: dict[int, dict[str, Any]] = {}
     last_idx: int | None = None
@@ -324,12 +343,21 @@ class Model:
     try:
       async with self.client.stream("POST", f"{BASE_URL}/chat/completions", json=body, headers=headers, timeout=timeout) as resp:
         if resp.status_code != 200:
-          text = (await resp.aread()).decode("utf-8", "replace")
+          text = (await asyncio.wait_for(resp.aread(), timeout=max(2.0, stream_end - time.monotonic()))).decode("utf-8", "replace")
           return await self._http_error(resp.status_code, text, resp.headers, messages, tools, deadline)
         ctype = (resp.headers.get("content-type") or "").lower()
         if "application/json" in ctype:
-          raw = (await resp.aread()).decode("utf-8", "replace")
-          data = json.loads(raw)
+          raw = (await asyncio.wait_for(resp.aread(), timeout=max(2.0, stream_end - time.monotonic()))).decode("utf-8", "replace")
+          try:
+            data = json.loads(raw)
+          except ValueError as exc:
+            err = ModelError(f"invalid JSON in model response: {exc}")
+            err.retryable = True
+            raise err from None
+          if not isinstance(data, dict):
+            err = ModelError(f"non-object JSON in model response: {type(data).__name__}")
+            err.retryable = True
+            raise err
           if data.get("error"):
             err = ModelError(f"response error: {json.dumps(data['error'])[:300]}")
             err.retryable = True
@@ -339,7 +367,17 @@ class Model:
             p, c, cached = self.budget.add(usage)
             await self.session.usage(MODEL or "model", p, c, cached)
           return reply
-        async for line in resp.aiter_lines():
+        line_iter = resp.aiter_lines()
+        while True:
+          left_sec = stream_end - time.monotonic()
+          if left_sec <= 0:
+            err = ModelError("stream exceeded wall-clock timeout")
+            err.retryable = True
+            raise err
+          try:
+            line = await asyncio.wait_for(line_iter.__anext__(), timeout=left_sec)
+          except StopAsyncIteration:
+            break
           if not line.startswith("data:"):
             continue
           data = line[5:].strip()
@@ -349,14 +387,20 @@ class Model:
             chunk = json.loads(data)
           except ValueError:
             continue
-          if chunk.get("usage"):
+          if not isinstance(chunk, dict):
+            continue
+          if isinstance(chunk.get("usage"), dict):
             usage = chunk["usage"]
           if chunk.get("error"):
             err = ModelError(f"stream error: {json.dumps(chunk['error'])[:300]}")
             err.retryable = True
             raise err
           for choice in chunk.get("choices") or []:
-            delta = choice.get("delta") or {}
+            if not isinstance(choice, dict):
+              continue
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+              delta = {}
             if delta.get("extra_content") is not None:
               msg_extra = self._merge_extra(msg_extra, delta["extra_content"])
             c = delta.get("content")
@@ -365,9 +409,20 @@ class Model:
             elif isinstance(c, list):
               content += [p["text"] for p in c if isinstance(p, dict) and isinstance(p.get("text"), str)]
             for tc in delta.get("tool_calls") or []:
-              f = tc.get("function") or {}
-              if "index" in tc and tc["index"] is not None:
-                idx = int(tc["index"])
+              if not isinstance(tc, dict):
+                continue
+              f = tc.get("function")
+              if not isinstance(f, dict):
+                f = {}
+              raw_index = tc.get("index")
+              idx_parsed: int | None = None
+              if raw_index is not None:
+                try:
+                  idx_parsed = int(raw_index)
+                except (TypeError, ValueError):
+                  idx_parsed = None
+              if idx_parsed is not None:
+                idx = idx_parsed
               else:
                 # Some OpenAI-compatible endpoints (e.g. Gemini) omit "index" on
                 # streamed tool_calls. Open a new slot when a new non-empty id
@@ -398,7 +453,7 @@ class Model:
                 slot["arguments"] += f["arguments"] if isinstance(f["arguments"], str) else json.dumps(f["arguments"])
             if choice.get("finish_reason"):
               finish = choice["finish_reason"]
-    except (httpx.TransportError, httpx.TimeoutException) as exc:
+    except (httpx.TransportError, httpx.TimeoutException, asyncio.TimeoutError) as exc:
       err = ModelError(f"{type(exc).__name__}: {exc}")
       err.retryable = True
       raise err from None
@@ -438,7 +493,16 @@ class Model:
           if val > 0:
             return val
         except ValueError:
-          pass
+          try:
+            dt = email.utils.parsedate_to_datetime(str(ra))
+            if dt is not None:
+              if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+              delta = (dt - datetime.now(timezone.utc)).total_seconds()
+              if delta > 0:
+                return delta
+          except (TypeError, ValueError):
+            pass
     m = re.search(r'retry\s+in\s+(\d+(?:\.\d+)?)s|"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', text, re.I)
     if m:
       try:
@@ -470,8 +534,8 @@ class Model:
       err.retryable = status in (408, 409, 425) or status >= 500
     if err.retryable:
       err.retry_after = self._parse_retry_after(headers, text)
-    err.context_full = status == 400 and bool(
-        re.search(r"context.?(length|window)|prompt is too long|maximum prompt|too many tokens|exceed", low)
+    err.context_full = status in (400, 413, 422) and bool(
+        re.search(r"context.?(length|window)|prompt is too long|maximum prompt|too many tokens|token.?limit|input.{0,24}too long|exceed", low)
     )
     raise err
 
@@ -1334,9 +1398,9 @@ async def recon(session: Session) -> Recon:
     lines = [f"MCP server '{name}': {len(client.tools)} tools"]
     for t in client.tools:
       desc = " ".join(str(t.get("description") or "").split())[:160]
-      schema = t.get("inputSchema") or {}
-      props = schema.get("properties") or {}
-      req = set(schema.get("required") or [])
+      schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
+      props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+      req = set(schema.get("required") or []) if isinstance(schema.get("required"), list) else set()
       args = ", ".join(f"{k}{'' if k in req else '?'}" for k in list(props)[:12])
       lines.append(f"- {t['name']}({args}): {desc}")
     catalog.append("\n".join(lines))
@@ -2006,19 +2070,34 @@ class Tools:
   async def run(self, name: str, args: dict[str, Any], read_only: bool) -> str:
     try:
       if name == "shell":
-        return await self.shell(str(args.get("command") or ""), args.get("timeout_sec") or 120)
+        cmd = args.get("command")
+        if not isinstance(cmd, str) or not cmd.strip():
+          return "error: 'command' must be a non-empty string"
+        return await self.shell(cmd, args.get("timeout_sec") if args.get("timeout_sec") is not None else 120)
       if name in ("read_file", "read"):
-        return await self.read(str(args.get("path") or ""), args.get("start_line"), args.get("max_lines"))
+        p = args.get("path")
+        if not isinstance(p, str) or not p.strip():
+          return "error: 'path' must be a non-empty string"
+        return await self.read(p, args.get("start_line"), args.get("max_lines"))
       if name in ("write_file", "write"):
         if read_only:
           return "error: this phase is read-only; do not write files"
-        return await self.write(str(args.get("path") or ""), args.get("content"), bool(args.get("append")))
+        p = args.get("path")
+        if not isinstance(p, str) or not p.strip():
+          return "error: 'path' must be a non-empty string"
+        return await self.write(p, args.get("content"), bool(args.get("append")))
       if name in ("edit_file", "edit"):
         if read_only:
           return "error: this phase is read-only; do not edit files"
-        return await self.edit(str(args.get("path") or ""), args.get("old_string"), args.get("new_string"))
+        p = args.get("path")
+        if not isinstance(p, str) or not p.strip():
+          return "error: 'path' must be a non-empty string"
+        return await self.edit(p, args.get("old_string"), args.get("new_string"))
       if name == "view_image":
-        return await self.image(str(args.get("path") or ""))
+        p = args.get("path")
+        if not isinstance(p, str) or not p.strip():
+          return "error: 'path' must be a non-empty string"
+        return await self.image(p)
       if name == "mcp_call":
         return await self.mcp_call(args)
       if name == "mcp_describe":
@@ -2074,7 +2153,7 @@ class Tools:
     except (TypeError, ValueError):
       s0 = 1
     try:
-      n = int(max_lines) if max_lines else 0
+      n = max(0, int(max_lines)) if max_lines else 0
     except (TypeError, ValueError):
       n = 0
     sel = lines[s0 - 1 : (s0 - 1 + n) if n else None]
@@ -2153,17 +2232,31 @@ class Tools:
     return None
 
   async def mcp_call(self, args: dict[str, Any]) -> str:
-    tool = str(args.get("tool") or "")
-    client = self._client(str(args.get("server") or ""), tool)
+    raw_tool = args.get("tool")
+    if not isinstance(raw_tool, str) or not raw_tool.strip():
+      return "error: 'tool' must be a non-empty string"
+    tool = raw_tool.strip()
+    raw_server = args.get("server")
+    server = raw_server.strip() if isinstance(raw_server, str) else ""
+    client = self._client(server, tool)
     if client is None:
       return f"error: no MCP server for tool {tool}; servers: {list(self.rc.mcp)}"
-    arguments = args.get("arguments") or {}
-    if isinstance(arguments, str):
+    raw_args = args.get("arguments")
+    if raw_args is None:
+      arguments: dict[str, Any] = {}
+    elif isinstance(raw_args, dict):
+      arguments = raw_args
+    elif isinstance(raw_args, str):
       try:
-        arguments = json.loads(arguments)
-      except ValueError:
-        arguments = {}
-    return clip(await client.call(tool, arguments if isinstance(arguments, dict) else {}), TOOL_RESULT_CHARS)
+        parsed = json.loads(raw_args)
+      except ValueError as exc:
+        return f"error: 'arguments' string is not valid JSON: {exc}"
+      if not isinstance(parsed, dict):
+        return "error: 'arguments' must be a JSON object"
+      arguments = parsed
+    else:
+      return f"error: 'arguments' must be a JSON object, got {type(raw_args).__name__}"
+    return clip(await client.call(tool, arguments), TOOL_RESULT_CHARS)
 
   def mcp_describe(self, args: dict[str, Any]) -> str:
     tool = str(args.get("tool") or "")
@@ -2221,6 +2314,25 @@ def compact(messages: list[dict[str, Any]], keep_recent: int = 8, cut: int = 700
       kept = [b for b in blocks if not (isinstance(b, dict) and b.get("type") == "image_url")]
       removed += sum(len(json.dumps(b)) for b in blocks) - sum(len(json.dumps(b)) for b in kept)
       messages[i]["content"] = kept + [{"type": "text", "text": "[earlier image removed from context; call view_image again if needed]"}]
+  return removed
+
+
+def _compact_aggressive(messages: list[dict[str, Any]]) -> int:
+  """Aggressive compaction for context-length-exceeded recovery: shrink tools + drop middle turns safely."""
+  removed = compact(messages, keep_recent=2, cut=150)
+  if len(messages) <= 8:
+    return removed
+  head = messages[:2]  # system + initial user task
+  # Find a safe tail cut point that does not orphan role=="tool" messages
+  tail_start = max(2, len(messages) - 4)
+  while tail_start > 2 and messages[tail_start].get("role") == "tool":
+    tail_start -= 1
+  if tail_start > 2:
+    dropped = messages[2:tail_start]
+    dropped_chars = size_of(dropped)
+    notice = {"role": "user", "content": f"[harness] {len(dropped)} earlier conversation turns were dropped to stay within the model context window. Continue from the current workspace state."}
+    messages[2:tail_start] = [notice]
+    removed += max(0, dropped_chars - len(notice["content"]))
   return removed
 
 
@@ -2291,16 +2403,20 @@ class Agent:
     return until is None or time.monotonic() < until - margin
 
   @staticmethod
-  def _parse_call(call: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+  def _parse_call(call: dict[str, Any]) -> tuple[str, dict[str, Any], str | None]:
     name = call["function"]["name"]
-    raw = call["function"].get("arguments") or "{}"
+    raw = call["function"].get("arguments")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+      return name, {}, None
+    if isinstance(raw, dict):
+      return name, raw, None
     try:
       args = json.loads(raw)
-      if not isinstance(args, dict):
-        args = {}
-    except ValueError:
-      args = {"command": raw} if name == "shell" else {}
-    return name, args
+    except ValueError as exc:
+      return name, {}, f"error: malformed tool-call arguments JSON for {name}: {exc}. Re-emit the tool call with valid JSON object arguments."
+    if not isinstance(args, dict):
+      return name, {}, f"error: malformed tool-call arguments JSON for {name}: expected JSON object, got {type(args).__name__}. Re-emit with a JSON object."
+    return name, args, None
 
   async def _execute_calls(self, calls: list[dict[str, Any]], read_only: bool, label: str) -> list[dict[str, Any]]:
     """Run consecutive read-only calls concurrently (up to PARALLEL_TOOL_MAX_INFLIGHT) while keeping writes serialized and preserving exact tool_call_id order."""
@@ -2308,28 +2424,31 @@ class Agent:
     results: list[dict[str, Any]] = []
     sem = asyncio.Semaphore(max(1, PARALLEL_TOOL_MAX_INFLIGHT))
 
-    async def run_one(call: dict[str, Any], name: str, args: dict[str, Any]) -> dict[str, Any]:
-      async with sem:
-        res = await self.tools.run(name, args, read_only)
+    async def run_one(call: dict[str, Any], name: str, args: dict[str, Any], err: str | None) -> dict[str, Any]:
+      if err is not None:
+        res = err
+      else:
+        async with sem:
+          res = await self.tools.run(name, args, read_only)
       await self.s.log(f"{label} step {self.steps}: {name} {json.dumps(args)[:300]} -> {res[:200]!r}")
       return {"role": "tool", "tool_call_id": call["id"], "content": res or "(no output)"}
 
     i = 0
     n = len(parsed)
     while i < n:
-      call, name, args = parsed[i]
-      if name in READ_ONLY_PARALLEL_TOOLS:
+      call, name, args, err = parsed[i]
+      if err is None and name in READ_ONLY_PARALLEL_TOOLS:
         j = i + 1
-        while j < n and parsed[j][1] in READ_ONLY_PARALLEL_TOOLS:
+        while j < n and parsed[j][3] is None and parsed[j][1] in READ_ONLY_PARALLEL_TOOLS:
           j += 1
         if j - i > 1:
-          batch = await asyncio.gather(*(run_one(c, nm, ar) for c, nm, ar in parsed[i:j]))
+          batch = await asyncio.gather(*(run_one(c, nm, ar, er) for c, nm, ar, er in parsed[i:j]))
           results.extend(batch)
         else:
-          results.append(await run_one(call, name, args))
+          results.append(await run_one(call, name, args, err))
         i = j
       else:
-        res = await self.tools.run(name, args, read_only)
+        res = err if err is not None else await self.tools.run(name, args, read_only)
         await self.s.log(f"{label} step {self.steps}: {name} {json.dumps(args)[:300]} -> {res[:200]!r}")
         results.append({"role": "tool", "tool_call_id": call["id"], "content": res or "(no output)"})
         i += 1
@@ -2341,6 +2460,8 @@ class Agent:
     last_text = ""
     nudges = 0
     warned = False
+    last_call_sig = ""
+    dup_streak = 0
     self.last_error = None
     phase_start = self.steps
     while True:
@@ -2354,7 +2475,11 @@ class Agent:
         await self.s.log(f"{label}: token soft limit reached ({self.budget.total})")
         break
       if size_of(messages) > CONTEXT_CHARS:
-        await self.s.log(f"{label}: compacted context, removed {compact(messages)} chars")
+        removed = compact(messages)
+        if removed == 0 and size_of(messages) > CONTEXT_CHARS:
+          removed = compact(messages, keep_recent=2, cut=400)
+        if removed > 0:
+          await self.s.log(f"{label}: compacted context, removed {removed} chars")
       if watch is not None and not read_only:
         directive = await watch.check(self.steps)
         if directive:
@@ -2368,13 +2493,24 @@ class Agent:
         reply = await self.model.chat(messages, specs, until)
       except ModelError as exc:
         if exc.context_full:
-          compact(messages, keep_recent=4, cut=300)
+          removed1 = compact(messages, keep_recent=4, cut=300)
+          await self.s.log(f"{label}: context full; compacted {removed1} chars and retrying")
           try:
             reply = await self.model.chat(messages, specs, until)
           except ModelError as exc2:
-            self.last_error = str(exc2)
-            await self.s.log(f"{label}: model failed: {exc2}")
-            break
+            if exc2.context_full:
+              removed2 = _compact_aggressive(messages)
+              await self.s.log(f"{label}: context still full; aggressive compaction removed {removed2} chars and retrying")
+              try:
+                reply = await self.model.chat(messages, specs, until)
+              except ModelError as exc3:
+                self.last_error = str(exc3)
+                await self.s.log(f"{label}: model failed after aggressive compaction: {exc3}")
+                break
+            else:
+              self.last_error = str(exc2)
+              await self.s.log(f"{label}: model failed: {exc2}")
+              break
         else:
           self.last_error = str(exc)
           await self.s.log(f"{label}: model failed: {exc}")
@@ -2402,12 +2538,30 @@ class Agent:
           messages.append({"role": "user", "content": "Please continue with the task, or reply with your summary if it is complete."})
           continue
         return last_text
+      call_sig = json.dumps(
+          [(c.get("function", {}).get("name"), c.get("function", {}).get("arguments")) for c in calls],
+          sort_keys=True,
+      )
+      if call_sig == last_call_sig:
+        dup_streak += 1
+      else:
+        last_call_sig = call_sig
+        dup_streak = 1
       self.tools.pending_images = []
       tool_msgs = await self._execute_calls(calls, read_only, label)
+      if dup_streak >= 3 and tool_msgs:
+        tool_msgs[-1]["content"] += (
+            f"\n[harness] Loop detected: you repeated the exact same tool call(s) {dup_streak} times in a row. "
+            "Do NOT repeat identical calls again; change your approach, write your deliverables, or finish and summarize."
+        )
+        await self.s.log(f"{label}: loop detected (identical tool-call streak={dup_streak})")
       messages.extend(tool_msgs)
       if self.tools.pending_images:
         messages.append({"role": "user", "content": [{"type": "text", "text": "Requested image(s):"}] + self.tools.pending_images})
         self.tools.pending_images = []
+      if dup_streak >= 5:
+        await self.s.log(f"{label}: breaking loop after {dup_streak} identical consecutive tool-call turns")
+        break
     # Phase ended by time/budget: ask for a summary without tools if there is still a little time.
     hard_end = None if until is None else until + WRAP_UP_SEC
     if self.last_error is None and self.before(hard_end, 30) and not self.s.cancelled.is_set():
@@ -2509,9 +2663,15 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     work.append({"role": "user", "content": EARLY_DIRECTIVE.format(pct=int(watch.progress(agent.steps) * 100)) + " Do not finish until they exist."})
     summary = await agent.run(work, False, work_until, "work-deliver", final=True, watch=watch, phase_steps=FIX_MAX_STEPS) or summary
     delivered = await watch.refresh()
-  status = await deliverable_status(session, rc)
-  report, delivered = await delivery_report(session, rc)
-  status = status + "\n" + report
+  try:
+    status = await deliverable_status(session, rc)
+    report, delivered = await delivery_report(session, rc)
+    status = status + "\n" + report
+  except Cancelled:
+    raise
+  except Exception as exc:
+    await session.log(f"after-work status check error: {exc}")
+    status = f"(status check error: {exc})"
   await session.log(f"after work: tokens={budget.total}; delivered={delivered}; status: {status[:800]}")
 
   rounds = 0
