@@ -2,6 +2,14 @@
 
 Flow for each task:
 
+v3.8 adds: explicit OOM (exit 137 / SIGKILL) diagnostic hint in shell tool,
+configurable long-thinking stream idle timeout (STREAM_IDLE_TIMEOUT, default
+900s) alongside wall-clock REQUEST_TIMEOUT, deep-merged verbatim preservation
+of thought_signature / extra_content / provider_specific_fields per tool call,
+API prompt_tokens-driven proactive cache-preserving compaction (default 820k
+tokens), and deterministic execution of optional /tmp/ple_verify_all.py
+constraint contracts in the Hygiene Gate and Post-Fix Re-Check.
+
 v3.7 adds: fault-tolerant model streaming & JSON parsing (wall-clock stream
 deadline enforcement, RFC 7231 HTTP-date Retry-After, retryable empty-choices
 and malformed-200-JSON handling, multi-stage context-length recovery including
@@ -107,6 +115,10 @@ PLAN_SHARE = _env_float("PLE_PLAN_SHARE", 0.08)
 RESERVE_SHARE = _env_float("PLE_RESERVE_SHARE", 0.22)
 WRAP_UP_SEC = _env_float("PLE_WRAP_UP_SEC", 150)
 REQUEST_TIMEOUT = _env_float("PLE_REQUEST_TIMEOUT", 1700)
+STREAM_IDLE_TIMEOUT = _env_float("PLE_STREAM_IDLE_TIMEOUT", 900)
+PROMPT_TOKEN_COMPACT_THRESHOLD = _env_int("PLE_PROMPT_TOKEN_COMPACT_THRESHOLD", 820_000)
+CONTRACT_VERIFY_PATH = "/tmp/ple_verify_all.py"
+CONTRACT_VERIFY_TIMEOUT = _env_int("PLE_CONTRACT_VERIFY_TIMEOUT", 60)
 IMAGE_MAX_BYTES = 4_500_000
 EARLY_SHARE = _env_float("PLE_EARLY_DELIVERY_SHARE", 0.28)
 SECOND_SHARE = _env_float("PLE_SECOND_DELIVERY_SHARE", 0.50)
@@ -134,7 +146,7 @@ Operating rules:
 - Read the task instruction closely and literally: exact output paths, file names, formats, templates, units, sign conventions, dates and scope. Put every deliverable exactly where and in the format asked. If the instruction names a template, fill that template.
 - Deliver early. Write a complete first version of every deliverable as soon as you understand the task (roughly within the first quarter of your effort), then improve it in place. A run that ends with no deliverable scores zero; an imperfect early deliverable earns partial credit. A shipped stub, placeholder or unchanged template does not count as a deliverable.
 - Do the engineering with code, not mental arithmetic. Write Python (numpy, scipy, sympy, pandas are usually available) for every calculation, and print intermediate values with units. Re-derive critical numbers a second way when feasible.
-- Hard constraints first. Safety, code and feasibility constraints are gates: on constraint/objective tasks any failed hard constraint caps the score (s = 0.4*p + 0.6*G*O'). Satisfy every hard constraint with margin before optimising cost or other objectives. Build your own checker script that evaluates each constraint from the governing documents and run it on your deliverable.
+- Hard constraints first. Safety, code and feasibility constraints are gates: on constraint/objective tasks any failed hard constraint caps the score (s = 0.4*p + 0.6*G*O'). Satisfy every hard constraint with margin before optimising cost or other objectives. Optionally write a standalone, fast Python verification script at /tmp/ple_verify_all.py (outside the deliverable workspace so it never pollutes deliverables) asserting the prompt's hard numerical, unit, tolerance, conservation-law, and schema constraints against the output files on disk (exit 0 on pass, non-zero with clear error lines on failure); the harness executes it automatically in deterministic hygiene gates.
 - Task-provided validators and oracles: if the workspace ships a validator, verifier, or oracle client script, you MUST inspect and run it against your final deliverable and resolve every failure it reports before finishing.
 - Watch for superseded or cancelled documents, addenda, revisions and documents written for a different project or structure; identify the governing revision explicitly.
 - Respect deliverable contracts exactly (required file names inside zips, exact JSON/YAML keys and unit suffixes like _in/_mm/_usd, CSV/XLSX column headers, live spreadsheet formulas when requested, IFC entity classes, PredefinedType and ObjectType values, property-set names, spreadsheet sheet names, document headings). Search the project files and task statement for the contract before guessing; if a contract detail is genuinely missing, follow the closest stated example and standard practice.
@@ -152,7 +164,7 @@ Your plan (plain text, under ~900 words) must state:
 1. Deliverables: every required output file with its exact path, format, template and naming, and any side effects required in applications (case tracking, email, document store).
 2. Governing sources: which documents govern, and which are superseded, cancelled or irrelevant.
 3. Requirements and hard constraints: the explicit acceptance criteria, safety/code limits, and gates that zero the score.
-4. Method: the calculation or review procedure, tools/libraries to use, and how to check the result deterministically (including any task-provided validator, verifier, or oracle script discovered in the workspace, plus your own checker script).
+4. Method: the calculation or review procedure, tools/libraries to use, and how to check the result deterministically (including any task-provided validator, verifier, or oracle script discovered in the workspace, plus an optional /tmp/ple_verify_all.py constraint-contract script).
 5. Risks: likely failure modes for this task and how to avoid them.
 6. Early-delivery target: what a complete first version contains."""
 
@@ -185,6 +197,7 @@ class Budget:
     self.output = 0
     self.cached = 0
     self.calls = 0
+    self.last_prompt_tokens = 0
 
   @property
   def total(self) -> int:
@@ -195,6 +208,8 @@ class Budget:
     completion = int(usage.get("completion_tokens") or 0)
     details = usage.get("prompt_tokens_details") or {}
     cached = int(details.get("cached_tokens") or usage.get("cache_read_input_tokens") or 0)
+    if prompt > 0:
+      self.last_prompt_tokens = prompt
     self.input += prompt
     self.output += completion
     self.cached += cached
@@ -266,7 +281,11 @@ class Model:
       return existing
     if isinstance(existing, dict) and isinstance(incoming, dict):
       merged = dict(existing)
-      merged.update(incoming)
+      for k, v in incoming.items():
+        if k in merged and isinstance(merged[k], dict) and isinstance(v, dict):
+          merged[k] = Model._merge_extra(merged[k], v)
+        else:
+          merged[k] = v
       return merged
     return incoming
 
@@ -306,6 +325,10 @@ class Model:
       }
       if tc.get("extra_content") is not None:
         call["extra_content"] = tc["extra_content"]
+      if tc.get("provider_specific_fields") is not None:
+        call["provider_specific_fields"] = tc["provider_specific_fields"]
+      if tc.get("thought_signature") is not None:
+        call["thought_signature"] = tc["thought_signature"]
       tool_calls.append(call)
     reply: dict[str, Any] = {
         "content": text,
@@ -314,6 +337,10 @@ class Model:
     }
     if msg.get("extra_content") is not None:
       reply["extra_content"] = msg["extra_content"]
+    if msg.get("provider_specific_fields") is not None:
+      reply["provider_specific_fields"] = msg["provider_specific_fields"]
+    if msg.get("thought_signature") is not None:
+      reply["thought_signature"] = msg["thought_signature"]
     return reply, usage
 
   async def _once(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, deadline: float | None) -> dict[str, Any]:
@@ -333,15 +360,19 @@ class Model:
       if remaining <= 1.0:
         raise ModelError("phase deadline reached")
       timeout = max(5.0, min(timeout, remaining))
+    idle_timeout = min(timeout, max(0.1, STREAM_IDLE_TIMEOUT))
+    req_timeout = httpx.Timeout(timeout, connect=min(60.0, timeout), read=idle_timeout)
     stream_end = time.monotonic() + timeout
     content: list[str] = []
     calls: dict[int, dict[str, Any]] = {}
     last_idx: int | None = None
     msg_extra: Any = None
+    msg_psf: Any = None
+    msg_tsig: Any = None
     finish = None
     usage: dict[str, Any] = {}
     try:
-      async with self.client.stream("POST", f"{BASE_URL}/chat/completions", json=body, headers=headers, timeout=timeout) as resp:
+      async with self.client.stream("POST", f"{BASE_URL}/chat/completions", json=body, headers=headers, timeout=req_timeout) as resp:
         if resp.status_code != 200:
           text = (await asyncio.wait_for(resp.aread(), timeout=max(2.0, stream_end - time.monotonic()))).decode("utf-8", "replace")
           return await self._http_error(resp.status_code, text, resp.headers, messages, tools, deadline)
@@ -374,10 +405,18 @@ class Model:
             err = ModelError("stream exceeded wall-clock timeout")
             err.retryable = True
             raise err
+          step_timeout = min(left_sec, idle_timeout)
           try:
-            line = await asyncio.wait_for(line_iter.__anext__(), timeout=left_sec)
+            line = await asyncio.wait_for(line_iter.__anext__(), timeout=step_timeout)
           except StopAsyncIteration:
             break
+          except asyncio.TimeoutError:
+            if stream_end - time.monotonic() <= 0:
+              err = ModelError("stream exceeded wall-clock timeout")
+            else:
+              err = ModelError(f"stream idle timeout ({idle_timeout:.1f}s without data)")
+            err.retryable = True
+            raise err from None
           if not line.startswith("data:"):
             continue
           data = line[5:].strip()
@@ -403,6 +442,10 @@ class Model:
               delta = {}
             if delta.get("extra_content") is not None:
               msg_extra = self._merge_extra(msg_extra, delta["extra_content"])
+            if delta.get("provider_specific_fields") is not None:
+              msg_psf = self._merge_extra(msg_psf, delta["provider_specific_fields"])
+            if delta.get("thought_signature") is not None:
+              msg_tsig = delta["thought_signature"]
             c = delta.get("content")
             if isinstance(c, str):
               content.append(c)
@@ -440,13 +483,17 @@ class Model:
                 else:
                   idx = last_idx
               last_idx = idx
-              slot = calls.setdefault(idx, {"id": "", "name": "", "arguments": "", "extra": None})
+              slot = calls.setdefault(idx, {"id": "", "name": "", "arguments": "", "extra": None, "psf": None, "tsig": None})
               if tc.get("id"):
                 slot["id"] = tc["id"]
-              # Gemini (OpenAI-compatible) attaches thought_signature in extra_content;
-              # it must be sent back with the tool call on the next turn or the API returns 400.
+              # Gemini (OpenAI-compatible / LiteLLM) attaches thought_signature in extra_content or
+              # provider_specific_fields; preserve verbatim on this slot only (never copy across siblings).
               if tc.get("extra_content") is not None:
                 slot["extra"] = self._merge_extra(slot["extra"], tc["extra_content"])
+              if tc.get("provider_specific_fields") is not None:
+                slot["psf"] = self._merge_extra(slot["psf"], tc["provider_specific_fields"])
+              if tc.get("thought_signature") is not None:
+                slot["tsig"] = tc["thought_signature"]
               if f.get("name") and not slot["name"]:
                 slot["name"] = f["name"]
               if f.get("arguments"):
@@ -477,10 +524,18 @@ class Model:
       }
       if slot.get("extra") is not None:
         call["extra_content"] = slot["extra"]
+      if slot.get("psf") is not None:
+        call["provider_specific_fields"] = slot["psf"]
+      if slot.get("tsig") is not None:
+        call["thought_signature"] = slot["tsig"]
       tool_calls.append(call)
     reply = {"content": "".join(content), "tool_calls": tool_calls, "finish": finish}
     if msg_extra is not None:
       reply["extra_content"] = msg_extra
+    if msg_psf is not None:
+      reply["provider_specific_fields"] = msg_psf
+    if msg_tsig is not None:
+      reply["thought_signature"] = msg_tsig
     return reply
 
   @staticmethod
@@ -2039,7 +2094,36 @@ async def delivery_report(session: Session, rc: Recon) -> tuple[str, list[str]]:
     raise
   except Exception as exc:
     lines.append(f"hygiene check error: {exc}")
+  try:
+    contract_line = await run_contract_verifier(session)
+    if contract_line:
+      lines.append(contract_line)
+  except Cancelled:
+    raise
+  except Exception as exc:
+    lines.append(f"CONTRACT VERIFICATION ERROR: runner exception: {exc}")
   return "\n".join(lines), delivered
+
+
+async def run_contract_verifier(session: Session) -> str | None:
+  """Execute /tmp/ple_verify_all.py if present. Returns None when absent (zero false positives)."""
+  path = CONTRACT_VERIFY_PATH
+  timeout = max(1, int(CONTRACT_VERIFY_TIMEOUT))
+  cmd = (
+      f"if [ ! -f {shlex.quote(path)} ]; then "
+      "printf '__PLE_NO_CONTRACT__\\n'; "
+      f"else python3 {shlex.quote(path)} 2>&1; fi"
+  )
+  res = await session.exec(cmd, timeout_sec=timeout)
+  out = str(res.get("output") or "").strip()
+  rc_code = res.get("exit_code")
+  if not res.get("timed_out") and rc_code == 0 and out == "__PLE_NO_CONTRACT__":
+    return None
+  if res.get("timed_out"):
+    return f"CONTRACT VERIFICATION ERROR: {path} timed out after {timeout}s" + (f"\n{clip(out, 2000)}" if out else "")
+  if rc_code != 0:
+    return f"CONTRACT VERIFICATION ERROR: {path} exited {rc_code}" + (f"\n{clip(out, 2000)}" if out else "")
+  return f"CONTRACT VERIFICATION PASS: {path} exited 0" + (f"\n{clip(out, 1000)}" if out else "")
 
 
 class Tools:
@@ -2124,13 +2208,22 @@ class Tools:
       timeout = 120
     res = await self.s.exec(command, timeout)
     out = str(res.get("output") or "")
+    exit_code = res.get("exit_code")
+    oom_killed = (not res.get("timed_out")) and (exit_code in (137, -9))
     flags = []
     if res.get("timed_out"):
       flags.append("timed out")
     if res.get("truncated"):
       flags.append("output truncated by evaluator")
-    head = f"exit_code={res.get('exit_code')}" + (f" ({', '.join(flags)})" if flags else "")
+    if oom_killed:
+      flags.append("OOM/SIGKILL")
+    head = f"exit_code={exit_code}" + (f" ({', '.join(flags)})" if flags else "")
     text = head + "\n" + clip(out, TOOL_RESULT_CHARS)
+    if oom_killed:
+      text += (
+          "\n[OOM KILLED (exit 137): process exceeded the 4 GB RAM container limit — "
+          "coarsen meshes, chunk data, or use sparse/out-of-core solvers instead of retrying unchanged]"
+      )
     if self.rc.mcp and AUTH_FAIL_RE.search(out) and HTTP_CALL_RE.search(command):
       text += (
           "\n[harness] This HTTP/REST request appears unauthenticated or forbidden. "
@@ -2464,6 +2557,7 @@ class Agent:
     dup_streak = 0
     self.last_error = None
     phase_start = self.steps
+    last_tok_compact_call = self.budget.calls
     while True:
       if self.s.cancelled.is_set():
         raise Cancelled()
@@ -2474,12 +2568,21 @@ class Agent:
       if self.budget.total > TOKEN_CAP * TOKEN_SOFT and label != "wrap":
         await self.s.log(f"{label}: token soft limit reached ({self.budget.total})")
         break
-      if size_of(messages) > CONTEXT_CHARS:
+      need_char_compact = size_of(messages) > CONTEXT_CHARS
+      need_tok_compact = (
+          PROMPT_TOKEN_COMPACT_THRESHOLD > 0
+          and self.budget.last_prompt_tokens >= PROMPT_TOKEN_COMPACT_THRESHOLD
+          and self.budget.calls > last_tok_compact_call
+      )
+      if need_char_compact or need_tok_compact:
         removed = compact(messages)
-        if removed == 0 and size_of(messages) > CONTEXT_CHARS:
+        if removed == 0 and (need_tok_compact or size_of(messages) > CONTEXT_CHARS):
           removed = compact(messages, keep_recent=2, cut=400)
+        if need_tok_compact:
+          last_tok_compact_call = self.budget.calls
         if removed > 0:
-          await self.s.log(f"{label}: compacted context, removed {removed} chars")
+          reason = f"prompt_tokens={self.budget.last_prompt_tokens}" if need_tok_compact else f"chars={size_of(messages)}"
+          await self.s.log(f"{label}: proactively compacted context ({reason}), removed {removed} chars")
       if watch is not None and not read_only:
         directive = await watch.check(self.steps)
         if directive:
@@ -2523,6 +2626,10 @@ class Agent:
         assistant["tool_calls"] = calls
       if reply.get("extra_content") is not None:
         assistant["extra_content"] = reply["extra_content"]
+      if reply.get("provider_specific_fields") is not None:
+        assistant["provider_specific_fields"] = reply["provider_specific_fields"]
+      if reply.get("thought_signature") is not None:
+        assistant["thought_signature"] = reply["thought_signature"]
       messages.append(assistant)
       if text.strip():
         last_text = text.strip()
@@ -2607,7 +2714,7 @@ def context_block(session: Session, rc: Recon) -> str:
   return "\n\n".join(parts)
 
 
-DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CORRUPT ", "py_compile: FAIL")
+DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:", "CORRUPT ", "py_compile: FAIL")
 
 
 async def solve(session: Session) -> str:
@@ -2651,7 +2758,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       {"role": "user", "content": (
           f"# Task\n{task}\n\n{ctx}"
           + (f"\n\n# Plan from the planning engineer\n{plan}" if plan else "")
-          + "\n\nStart by confirming the deliverables and their exact paths, then produce a complete first version early."
+          + "\n\nStart by confirming the deliverables and their exact paths, then produce a complete first version early. If helpful, write a fast standalone constraint checker at /tmp/ple_verify_all.py (exit 0 on pass, non-zero on failure) — the harness runs it automatically in deterministic hygiene gates."
       )},
   ]
   watch = DeliveryWatch(session, rc, total)
