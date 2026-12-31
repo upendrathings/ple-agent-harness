@@ -130,6 +130,10 @@ PARALLEL_TOOL_MAX_INFLIGHT = _env_int("PLE_PARALLEL_TOOL_MAX_INFLIGHT", 8)
 MAX_FIX_ROUNDS = _env_int("PLE_MAX_FIX_ROUNDS", 2)
 PLAN_SHARE = _env_float("PLE_PLAN_SHARE", 0.08)
 RESERVE_SHARE = _env_float("PLE_RESERVE_SHARE", 0.22)
+# Dev-only ablation switch (never set in submission.yaml). PLE_ABLATION=bare disables the plan phase,
+# the deterministic status/hygiene gates and the review/fix rounds, leaving recon plus a single work loop
+# with the same tools and token cap. Unset or any other value: unchanged default path.
+ABLATION_BARE = (os.environ.get("PLE_ABLATION") or "").strip().lower() == "bare"
 WRAP_UP_SEC = _env_float("PLE_WRAP_UP_SEC", 150)
 REQUEST_TIMEOUT = _env_float("PLE_REQUEST_TIMEOUT", 1700)
 STREAM_IDLE_TIMEOUT = _env_float("PLE_STREAM_IDLE_TIMEOUT", 900)
@@ -3202,8 +3206,11 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
   total = (session.deadline - session.started) if session.deadline else None
   long_task = total is None or total > 900
 
+  if ABLATION_BARE:
+    await session.log("ablation: PLE_ABLATION=bare (dev-only): plan, deterministic gates and review/fix disabled")
+
   plan = ""
-  if long_task:
+  if long_task and not ABLATION_BARE:
     plan_until = None if total is None else session.started + total * PLAN_SHARE
     plan_msgs = [
         {"role": "system", "content": SYSTEM + "\n\n" + PLANNER},
@@ -3225,6 +3232,12 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
   watch = DeliveryWatch(session, rc, total)
   summary = await agent.run(work, False, work_until, "work", final=True, watch=watch, phase_steps=WORK_MAX_STEPS)
   delivered = await watch.refresh()
+  if ABLATION_BARE:
+    # Bare loop: no early-delivery push, no status/hygiene gates, no review or fix rounds.
+    final = summary or session.final_message or "(bare ablation: work loop ended)"
+    session.final_message = final
+    await session.log(f"after work (ablation bare): tokens={budget.total}; delivered={delivered}")
+    return final
   # The worker stopped on its own without delivering: push it once more while execution time remains.
   if not delivered and agent.last_error is None and agent.before(work_until, 120) and budget.total <= TOKEN_CAP * TOKEN_SOFT:
     await session.log("work ended with no real deliverable; injecting early-delivery directive")
