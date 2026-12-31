@@ -3,12 +3,12 @@
 **Subtitle:** Zero-token IFC, archive, and formula verification gates plus 1.8M-char cache preservation for physical engineering on Gemini 4 Neon.
 
 - **Repository:** https://github.com/upendrathings/ple-agent-harness (public, Apache-2.0)
-- **Commit SHA (`main`):** `9a76fbfd9c9c1ee99eefac8c3eecedd3197782b8`
+- **Harness code commit:** `3fbaf1c1727696388ced3979d6f4bf914e339d46` (identical `harness.py` on `main`)
 - **Primary Stage 2 Model (`model_api`):** `google-cloud/gemini-4-neon`
-- **Other Models Tested Locally (Dev):** `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.6-flash`, `recursive/flint-v1.1:free` *(Section 4)*
-- **Dev Summary (6 exported dev tasks, free-tier Flash-Lite):** Best rewards `0.1243` (Civil), `0.0968` (Electrical, `v3.5` `gemini-3.5-flash-lite`), `0.0429` (Structural); mean over 6 exported tasks `0.0440` (`0.0091` over all 29 with 23 unrun = 0); dev cost `$0`; median wall `10.8 min/task`; **Stage 2 `gemini-4-neon` projection: `$7.58/task` at 85% cache / 120K output, range `$5.81–$18.82` (Section 3)**.
+- **Other Models Tested (Dev):** `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.6-flash`, `recursive/flint-v1.1:free` *(Section 4)*
+- **Dev Summary (6 exported dev tasks, free-tier Flash-Lite):** Best rewards `0.1243` (Civil), `0.0968` (Electrical, `v3.5` `gemini-3.5-flash-lite`), `0.0429` (Structural); mean over 6 exported tasks `0.0440` (`0.0091` over all 29, 23 unrun = 0); dev cost `$0`; median `10.8 min/task`; **Stage 2 `gemini-4-neon` projection: `$7.58/task` at 85% cache / 120K output, range `$5.81–$18.82` (Section 3)**.
 
-> **TL;DR:** PLE's `G = 0` hard-gate cliff zeroes deliverables on one schema, packaging, or formula error—even Google's `pi-opus` (`0.491` mean) scored `0.0` on 4 dev tasks. Across 20 live dev runs (`v2 → v3.5`) and hardening through `v3.9`, `ple-plan-verify-v3` pairs **zero-token deterministic gates** (IFC schema/representation, ZIP/XLSX completeness, formula errors, post-fix re-checks) with **1.8M-char cache preservation** (projected **2.7×** `gemini-4-neon` cost cut, `$20.40 → $7.58/task`), plus `v3.7–v3.9` streaming fault tolerance and dynamic MCP tool projection.
+> **TL;DR:** PLE's `G = 0` hard-gate cliff zeroes deliverables on one schema, packaging, or formula error—even `pi-opus` (`0.491` mean) scored `0.0` on 4 dev tasks. Across 20 live dev runs (`v2 → v3.5`) and hardening through `v3.9`, `ple-plan-verify-v3` pairs **zero-token deterministic gates** (IFC schema/representation, ZIP/XLSX completeness, formula errors, post-fix re-checks) with **1.8M-char cache preservation** (projected **2.7×** `gemini-4-neon` cost cut, `$20.40 → $7.58/task`), plus `v3.7–v3.9` fault tolerance and dynamic MCP tool projection.
 
 ---
 
@@ -40,7 +40,7 @@ Across **20 live dev runs (`v2 → v3.5`, 15 completed graded)** in all 4 discip
 3. **Work (≤220 steps):** Targeted `edit_file` patching, parallel read-only calls (`MAX_INFLIGHT = 8`), `600 s` solver timeout, `DeliveryWatch` pacing (first draft by 28%/50% budget).
 4. **Deterministic Hygiene Gate (0 LLM tokens):** Inspects modified/archived deliverables before review; blocking tokens (`DET_ERROR_TOKENS`) forbid `PASS` and trigger repair:
    - **Selective IFC EXPRESS & Representation Gate (`v3.4 + v3.6`):** Full `ifcopenshell.validate(..., express_rules=True)` flags even valid references, so `v3.6` enforces high-signal checks: non-empty `IfcProject.Name`, basic `ifcopenshell.validate`, unit-scale and building-overlap checks, **`IFC REPRESENTATION ERROR`** (each `IfcShapeRepresentation`'s `RepresentationType` must match its `Items`, e.g. `IfcBlock` requires `CSG`; plus non-entity items), and **`IFC EMPTY GEOMETRY ERROR`** (0-geometry stubs).
-   - **ZIP / XLSX / Formula Gate (`v3.2–v3.6`):** Rejects 0-byte/corrupt files, stale un-zipped edits, header-only multi-sheet workbooks, **`FORMULA ERROR`** (e.g. `#REF!`, `#DIV/0!` in formulas, cached values, CSV/TSV), missing live formulas, and `<10`-row sparse registers.
+   - **ZIP / XLSX / Formula Gate (`v3.2–v3.6`):** Rejects 0-byte/corrupt files, stale un-zipped edits, header-only multi-sheet workbooks, **`FORMULA ERROR`** (e.g. `#REF!`, `#DIV/0!` in formulas, cached values, CSV/TSV), and warns on missing live formulas or `<10`-row sparse registers.
    - **Structured Text Gate:** Validates fenced JSON/YAML blocks and standalone JSON/CSV files.
 5. **Independent Review (≤35 steps):** Fresh verifier prompt audits deliverables plus the hygiene report; outputs `PASS`, `FAIL`, or `REVIEW_ERROR`.
 6. **Targeted Fix (≤2 rounds, ≤60 steps/round):** Patches findings via `edit_file` and re-archives `submission.zip`.
@@ -53,7 +53,7 @@ Across **20 live dev runs (`v2 → v3.5`, 15 completed graded)** in all 4 discip
 
 **Version Ablations & Tests (`v2 → v3.9`):** `v2 → v3` lifted DCSM (`data-center-site-model`) from `EXTRACTION_FAILED` to `1_schema=PASS` and cut MEP clashes `31,375 → 26,796`; `v3.1 → v3.2` cut `foundation-strategy` tokens **3.6×**; `v3.3 → v3.5` recovered `mv-conveyance-study` from `0.0000` to **`0.0968`** (+22.4% vs `v3.1`, **89.6%** cache); `v3.5 → v3.6` offline tests catch all **130** `IfcBlock`/`SweptSolid` mismatches on the real `v3.5` MEP IFC, non-entity items on `v2` DCSM, stub IFCs, and `#REF!/#DIV/0!` cells, with **0 false positives** on the reference artifacts. `v3.7` fault injection passed **18/18**; the `v3.9` test projects a **141-tool** MCP server to the top **30** tools natively (bind cap **40**).
 
-**Why This Transfers to Gemini 4 Neon:** Frontier models solve far more physics (`agy + Neon`: `0.507` on 56 hidden tasks) yet still hit packaging/schema zeros (`pi-opus`: 4 dev zeros). `v3.9` lifts artificial limits (`75`-step, `600K` compaction, `120 s` shell) while guarding Neon with zero-token gates.
+**Why This Transfers to Gemini 4 Neon:** Frontier models solve far more physics (`agy + Neon`: `0.507` on 56 hidden tasks) yet still hit hard-gate zeros (`pi-opus`: 4 dev zeros). `v3.9` lifts artificial limits (`75`-step, `600K` compaction, `120 s` shell) while guarding Neon with zero-token gates.
 
 ![System Architecture](fig1_architecture.png)
 *Figure 1: Seven-stage `ple-plan-verify-v3` (`v3.9`) loop with zero-token hygiene gates before review and after the final fix pass, and 1.8M-char cache-preserving context.*
@@ -79,7 +79,7 @@ Compaction uses two thresholds: `CONTEXT_CHARS` = **`1,800,000`** (~450K tokens 
 | `google-cloud/gemini-4-hydrogen` | $1.50 / $7.50 / $0.075 | $3.79 | $10.20 | Unbenchmarked |
 | `google-cloud/glm-5.2` | $1.40 / $4.40 / $0.14 | $3.82 | $9.49 | Unbenchmarked |
 
-`gemini-4-neon` Pareto-dominates `claude-opus-5-5` and `gemini-4-carbon` (25% cheaper, higher published test score).
+`gemini-4-neon` Pareto-dominates `claude-opus-5-5` (25% cheaper, higher published score) and is 25% cheaper than `gemini-4-carbon` (unbenchmarked).
 
 ![Pareto Cost & Cache Efficiency](fig2_score_vs_cost_pareto.png)
 *Figure 2: (A) Analytical Stage 2 per-task cost under locked Kaggle pricing (85% cache-preserved `v3.5–v3.9` vs 40% cache-busted `v3.4`); (B) Observed input tokens, prefix cache hit rates (60.3%–91.2%), and rewards across live `v2 → v3.5` dev runs.*
@@ -103,12 +103,12 @@ Compaction uses two thresholds: `CONTEXT_CHARS` = **`1,800,000`** (~450K tokens 
 
 **Provider Adapters in Code:** The client adapts per model: Claude gets explicit `cache_control` markers on the system and newest message (`_mark_cache`); reasoning effort defaults to `xhigh` for Gemini 4 Neon/Hydrogen/Helium, `max` for Claude/GLM, else `high`; an HTTP 400 naming `max_completion_tokens`, `reasoning_effort` or `stream_options` disables that parameter and retries; streamed tool calls missing `index` are reassembled by id/name; `thought_signature` is kept per tool call.
 
-**Honest Limitations:** (1) Local runs used free-tier models (mainly Flash-Lite); **0** live `gemini-4-neon` runs, and `model_api` is set to it for Stage 2 (disclosed). (2) Only **6/29** dev tasks ran. (3) The `$5.81–$18.82/task` range is analytical, not a measured Neon invoice. (4) Gates added after `v3.5` were verified offline on real broken artifacts, not live reruns.
+**Honest Limitations:** (1) Local runs used free-tier models (mostly Flash-Lite); **0** live `gemini-4-neon` runs; `model_api` is set to it for Stage 2 (disclosed). (2) Only **6/29** dev tasks ran. (3) The `$5.81–$18.82/task` range is analytical, not a Neon invoice. (4) Gates added after `v3.5` were verified offline on real broken artifacts, not live reruns.
 
 ---
 
 ## 5. Verification, Reproducibility & Artifacts (15 pts)
 
-Reproducible from `https://github.com/upendrathings/ple-agent-harness` (commit `3fbaf1c1727696388ced3979d6f4bf914e339d46`):
-- **Regression Suite:** `test_v31`–`test_v39` all pass, including `v3.7`'s 18/18 fault-injection tests (Section 2).
+Reproducible from `https://github.com/upendrathings/ple-agent-harness` (harness code commit `3fbaf1c1727696388ced3979d6f4bf914e339d46`, identical `harness.py` on `main`):
+- **Regression Suite:** `test_v31`–`test_v39` all pass, including `v3.7`'s 18/18 fault-injection tests.
 - **Kit & Sandbox Checks:** `kit validate entry` (**PASS**: `ple-plan-verify-v3, google-cloud/gemini-4-neon; egress none`); `kit artifacts entry` (**PASS**: 6/29 usable, `2.7 MiB` vs 512 MiB cap, 0 symlinks/LFS/secrets); `kit check --no-smoke --rebuild entry` (**PASS**: `111 MiB` in `20 s` vs 2 GiB / 30 min caps); prior live `kit check` on `devrun-entry` passed `listen`, `smoke`, and `mcp`. `REQUEST_TIMEOUT = 1700 s` stays inside the 30-min egress idle cutoff.
