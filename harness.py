@@ -2,6 +2,15 @@
 
 Flow for each task:
 
+v3.12 adds (branch v3.12-gate-fixes, not merged): STATUS_SCRIPT inspects root-level
+deliverables (dead pass loop), PATH_RE case-insensitive and multi-dot names,
+UNIT SCALE WARNING demoted to advisory (false-positives on metric site models in
+survey/UTM coordinates), IFC overlap ignores pairs separated vertically,
+"CORRUPT "/"py_compile: FAIL" anchored to STATUS_SCRIPT lines, one post-fix
+deterministic repair allowed after the last fix round, MCP projection keeps bind
+order, prompt-token compaction hysteresis (+100K tokens), and an advisory
+reviewer instruction on explicit questions, thresholds and document elements.
+
 v3.9 adds: dynamic native MCP tool-set projection for >40-tool servers (top-N
 task-relevant tools by TF-IDF overlap with the task prompt are bound natively
 with sanitized schemas; mcp_bind_tools binds more mid-run, capped at 40 native
@@ -189,10 +198,11 @@ Check against the task instruction and the governing documents:
 - Verbatim catalogue/spec grounding: check in code that every component, material, product, or code ID (and combination) used in the deliverables appears verbatim in the task's provided reference tables, catalogues or specifications; flag any invented or altered ID.
 - Exhaustive requirement register: when the deliverables include a requirement/constraint register, confirm it enumerates every hard requirement from the specification with exact values, not a partial sample.
 - Every hard safety/feasibility/code constraint is satisfied; flag violations precisely.
+- Explicit coverage: check that every explicit question, every threshold or criterion comparison, and every required document element in # Task (for example a signature/sign-off block when a memo or letter is requested) is explicitly addressed in the deliverable itself, with the computed values and the conclusion stated; a value that appears only in tool output or the engineer's summary does not count.
 
 Verify independently and by execution. Do not trust the worker's own checker or summary:
 0. Contract verification: if the deterministic status contains CONTRACT VERIFICATION ERROR (from /tmp/ple_verify_all.py), NEVER reply PASS; report the failing assertions as fix items.
-1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, ZERO-BYTE FILE ERROR, CORRUPT FILE ERROR, HEADER-ONLY SHEET ERROR, FORMULA ERROR, IFC EXPRESS ERROR, IFC REPRESENTATION ERROR, IFC EMPTY GEOMETRY ERROR, SYNTAX ERROR, UNIT SCALE WARNING, or IFC OVERLAP WARNING is present.
+1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, ZERO-BYTE FILE ERROR, CORRUPT FILE ERROR, HEADER-ONLY SHEET ERROR, FORMULA ERROR, IFC EXPRESS ERROR, IFC REPRESENTATION ERROR, IFC EMPTY GEOMETRY ERROR, SYNTAX ERROR, or IFC OVERLAP WARNING is present. A UNIT SCALE WARNING is a heuristic hint, not proof: check the actual coordinates and element sizes on the file (site models in metres placed in survey/UTM/state-plane coordinates legitimately have very large coordinates) and flag it only if the geometry is really mis-scaled.
 2. Task-provided validators / oracles: if the workspace ships a validator, verifier, or oracle client script, run it independently against the deliverable during review and confirm every check passes.
 3. Anti-self-deception: NEVER trust a self-written checker's "0 errors", "0 clashes", or "PASS" printout without reading the checker script's code to confirm no checks are hardcoded, stubbed, skipped, or returning constant zeros. Always verify physical coordinate ranges, bounding boxes, and unit consistency directly on the generated deliverable file itself.
 4. Script deliverables: run each script exactly as the task's CLI contract specifies (same arguments, working directory and inputs), then open and inspect the artifact it generates.
@@ -820,7 +830,7 @@ def clip(text: str, limit: int) -> str:
   return text[:head] + f"\n... [{len(text) - limit} characters omitted] ...\n" + text[-tail:]
 
 
-PATH_RE = re.compile(r"(/?(?:[\w.\-]+/)*[\w\-]+\.(?:zip|docx|xlsx|pptx|pdf|md|txt|csv|json|py|ifc|dxf|eml))\b")
+PATH_RE = re.compile(r"(/?(?:[\w.\-]+/)*[\w.\-]*[\w\-]\.(?:zip|docx|xlsx|pptx|pdf|md|txt|csv|json|py|ifc|dxf|eml))\b", re.I)
 DELIVER_WORDS = re.compile(r"deliver|output|write|save|submit|return|produce|named|file[d]? |create|issue", re.I)
 
 
@@ -1970,6 +1980,9 @@ def _check_ifc(p, size):
                         ox = min(ax1, bx1) - max(ax0, bx0)
                         oy = min(ay1, by1) - max(ay0, by0)
                         if ox > eps and oy > eps:
+                            # v3.12: buildings stacked vertically (e.g. podium + tower) share a footprint but do not clash
+                            if None not in (az0, az1, bz0, bz1) and (min(az1, bz1) - max(az0, bz0)) < -eps:
+                                continue
                             overlaps.append("%s vs %s (dx=%.2f, dy=%.2f)" % (na, nb, ox, oy))
                 if overlaps:
                     diags.append(
@@ -2059,7 +2072,7 @@ for r in roots:
 for f in sorted(os.listdir(roots[0])) if roots else []:
     p = os.path.join(roots[0], f)
     if os.path.isfile(p) and f.lower().endswith((".docx", ".xlsx", ".pdf", ".zip", ".ifc", ".md", ".csv")) and p not in seen:
-        pass
+        show(p)
 if not seen:
     print("(no deliverable files found yet)")
 '''
@@ -2306,7 +2319,7 @@ class Tools:
     if self.rc.mcp:
       total_mcp = sum(len(c.tools) for c in self.rc.mcp.values())
       if self.mcp_projected:
-        tools += [self.mcp_native[n] for n in sorted(self.mcp_bound)]
+        tools += [self.mcp_native[n] for n in self.mcp_bound]
         tools += [MCP_CALL, MCP_SCHEMA, MCP_BIND]
       elif 0 < total_mcp <= MCP_DIRECT_MAX_TOOLS:
         seen_names: set[str] = set(BUILTIN_TOOL_NAMES)
@@ -2737,6 +2750,7 @@ class Agent:
     self.last_error = None
     phase_start = self.steps
     last_tok_compact_call = self.budget.calls
+    tok_compact_floor: int | None = None  # v3.12: prompt_tokens level after the last effective token-triggered compaction
     while True:
       if self.s.cancelled.is_set():
         raise Cancelled()
@@ -2752,6 +2766,9 @@ class Agent:
           PROMPT_TOKEN_COMPACT_THRESHOLD > 0
           and self.budget.last_prompt_tokens >= PROMPT_TOKEN_COMPACT_THRESHOLD
           and self.budget.calls > last_tok_compact_call
+          # hysteresis: after an effective compaction, wait until the prompt grew by another 100K tokens,
+          # so a prompt that stays just above the threshold does not rewrite history on every step
+          and (tok_compact_floor is None or self.budget.last_prompt_tokens >= tok_compact_floor + 100_000)
       )
       if need_char_compact or need_tok_compact:
         removed = compact(messages)
@@ -2759,6 +2776,8 @@ class Agent:
           removed = compact(messages, keep_recent=2, cut=400)
         if need_tok_compact:
           last_tok_compact_call = self.budget.calls
+          if removed > 0:
+            tok_compact_floor = self.budget.last_prompt_tokens
         if removed > 0:
           reason = f"prompt_tokens={self.budget.last_prompt_tokens}" if need_tok_compact else f"chars={size_of(messages)}"
           await self.s.log(f"{label}: proactively compacted context ({reason}), removed {removed} chars")
@@ -2900,15 +2919,41 @@ def context_block(session: Session, rc: Recon) -> str:
 
 def _postfix_failure_summary(label: str, status: str) -> str:
   """Explicitly surface contract-verification and deterministic hygiene failures after Fix."""
-  hits = [tok for tok in DET_ERROR_TOKENS if tok in status]
-  lines = [ln.strip() for ln in status.splitlines() if "CONTRACT VERIFICATION ERROR" in ln or any(tok in ln for tok in DET_ERROR_TOKENS)]
+  hits = det_error_hits(status)
+  lines = [
+      ln.strip() for ln in status.splitlines()
+      if "CONTRACT VERIFICATION ERROR" in ln or any(tok in ln for tok in DET_ERROR_TOKENS)
+      or any(rx.search(ln) for rx in DET_LINE_RES)
+  ]
   if not hits:
     return f"{label}: PASS (no CONTRACT VERIFICATION ERROR or deterministic error tokens)"
   detail = " | ".join(dict.fromkeys(lines))
   return f"{label}: FAILURE surfaced: tokens={hits}; " + clip(detail, 1500)
 
 
-DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:", "CORRUPT ", "py_compile: FAIL")
+# v3.12: "UNIT SCALE WARNING:" is advisory (it fires on valid metric site models placed in survey/UTM
+# coordinates); it is still shown to the reviewer, but no longer blocks PASS by itself.
+DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:")
+# Only STATUS_SCRIPT prints these, on its "<path>  <n> bytes ..." lines; anchoring keeps free text such as
+# /tmp/ple_verify_all.py stdout (e.g. "Checked CORRUPT archives: 0") from counting as a deterministic error.
+DET_LINE_RES = (
+    re.compile(r"^.+?\s{2}\d+ bytes\b.*\barchive: CORRUPT\b"),
+    re.compile(r"^.+?\s{2}\d+ bytes\b.*\bpy_compile: FAIL\b"),
+)
+
+
+def det_error_hits(status: str) -> list[str]:
+  """Deterministic error tokens present in a deliverable status (hard blockers only)."""
+  hits = [tok for tok in DET_ERROR_TOKENS if tok in status]
+  for ln in status.splitlines():
+    for rx, label in zip(DET_LINE_RES, ("CORRUPT ", "py_compile: FAIL")):
+      if rx.search(ln) and label not in hits:
+        hits.append(label)
+  return hits
+
+
+def has_det_error(status: str) -> bool:
+  return bool(det_error_hits(status))
 
 
 async def solve(session: Session) -> str:
@@ -3005,7 +3050,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       verdict = f"REVIEW_ERROR: {review_err}"
     first = verdict.strip().splitlines()[0].strip("*_ .#").upper() if verdict.strip() else ""
     missing = "MISSING:" in status or "no deliverable files found" in status or not delivered
-    det_error = any(tok in status for tok in DET_ERROR_TOKENS)
+    det_error = has_det_error(status)
     await session.log(f"review {rounds}: {verdict[:1200]}")
     if review_err:
       if not missing and not det_error:
@@ -3039,8 +3084,8 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     post_report, post_delivered = await delivery_report(session, rc)
     post = post_status + "\n" + post_report
     post_missing = "MISSING:" in post or "no deliverable files found" in post or not post_delivered
-    post_det = any(tok in post for tok in DET_ERROR_TOKENS)
-    prev_det = any(tok in status for tok in DET_ERROR_TOKENS)
+    post_det = has_det_error(post)
+    prev_det = has_det_error(status)
     await session.log(
         f"post-fix hygiene (fix rounds used={rounds}/{MAX_FIX_ROUNDS}): det_error={post_det} (before={prev_det}); "
         f"delivered={post_delivered}; status: {post[:1500]}"
@@ -3049,7 +3094,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     status, delivered = post, post_delivered
     left = session.time_left()
     if (
-        post_det and rounds < MAX_FIX_ROUNDS and agent.last_error is None
+        post_det and rounds <= MAX_FIX_ROUNDS and agent.last_error is None
         and (left is None or left >= 180)
         and budget.total <= TOKEN_CAP * TOKEN_SOFT
     ):
@@ -3066,7 +3111,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       rep_status = await deliverable_status(session, rc)
       rep_report, delivered = await delivery_report(session, rc)
       status = rep_status + "\n" + rep_report
-      await session.log(f"after post-fix repair: det_error={any(tok in status for tok in DET_ERROR_TOKENS)}; status: {status[:1500]}")
+      await session.log(f"after post-fix repair: det_error={has_det_error(status)}; status: {status[:1500]}")
       await session.log(_postfix_failure_summary("after post-fix repair", status))
   except Cancelled:
     raise
