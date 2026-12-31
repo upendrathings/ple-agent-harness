@@ -279,6 +279,9 @@ async def test_10b_deliverable_status_passes_baseline() -> None:
     rc.baseline = await H.snapshot(s, rc.hints)
     rc.baseline_ok = True
     assert rc.baseline, rc.baseline
+    bpath = str(Path(td, "..", "baseline_10b.json"))
+    Path(bpath).write_text(json.dumps({p: i.get("h") for p, i in rc.baseline.items()}))
+    rc.baseline_path = bpath
     st = await H.deliverable_status(s, rc)
     assert "background_site.ifc" not in st, st
     Path(td, "result.ifc").write_text(BROKEN_IFC)
@@ -468,6 +471,140 @@ def test_19_hygiene_isolation() -> None:
   print("[PASS] 19 hygiene: a slow file check is cut per file; other files' errors still reported")
 
 
+# ---------------- round 3 (Gemini Neon final check) ----------------
+
+def _status_args(root: str, extra: list[str]) -> str:
+  r = subprocess.run([sys.executable, "-c", H.STATUS_SCRIPT, json.dumps([]), root] + extra, capture_output=True, text=True, timeout=120)
+  return r.stdout + r.stderr
+
+
+# 20. PLE_BASELINE via file: 5,000-file baseline; untrusted baseline skips root fallback
+def test_20_baseline_file() -> None:
+  with tempfile.TemporaryDirectory() as td:
+    big = {f"/workspace/inputs/dir_{i // 100}/background_file_{i:05d}.xlsx": "0123456789abcdef" for i in range(5000)}
+    inp = Path(td, "background_site.ifc")
+    inp.write_text(BROKEN_IFC)
+    big[os.path.realpath(str(inp))] = __import__("hashlib").sha256(inp.read_bytes()).hexdigest()[:16]
+    bf = Path(td, "baseline.json")
+    bf.write_text(json.dumps(big))
+    assert bf.stat().st_size > 131072, bf.stat().st_size
+    out = _status_args(td, ["PLE_BASELINE_FILE:" + str(bf)])
+    assert "background_site.ifc" not in out and not H.has_det_error(out), out
+    Path(td, "result.ifc").write_text(BROKEN_IFC)
+    out2 = _status_args(td, ["PLE_BASELINE_FILE:" + str(bf)])
+    assert "result.ifc" in out2 and "background_site.ifc" not in out2 and H.has_det_error(out2), out2
+    # untrusted baseline: root fallback skipped entirely (v3.9 behaviour)
+    skip = _status_args(td, ["PLE_BASELINE_SKIP"])
+    assert "result.ifc" not in skip and "background_site.ifc" not in skip, skip
+    # missing baseline file: treated as untrusted
+    miss = _status_args(td, ["PLE_BASELINE_FILE:" + str(Path(td, "nope.json"))])
+    assert "result.ifc" not in miss, miss
+  print("[PASS] 20 baseline passed by file (5,000 entries, >128 KiB); SKIP / missing file disables the root fallback")
+
+
+async def test_21_recon_writes_baseline_once() -> None:
+  with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as tmpd:
+    Path(td, "background_site.ifc").write_text(BROKEN_IFC)
+    bfile = str(Path(tmpd, "ple_baseline.json"))
+
+    class S:
+      workdir = td
+      cancelled = asyncio.Event()
+      calls = 0
+      async def exec(self, cmd, timeout_sec=120):
+        if "hashlib" in cmd:
+          self.calls += 1
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout_sec)
+        return {"exit_code": r.returncode, "output": r.stdout + r.stderr}
+      async def write_bytes(self, path, data, append=False):
+        Path(bfile).write_bytes(data)
+        return {"ok": True}
+    s = S()
+    orig = H.BASELINE_FILE
+    H.BASELINE_FILE = bfile
+    try:
+      rc = H.Recon()
+      rc.baseline, ok = await H.snapshot_ex(s, rc.hints)
+      rc.baseline_ok = ok
+      assert ok and rc.baseline
+      w = await s.write_bytes(bfile, json.dumps({p: i.get("h") for p, i in rc.baseline.items()}).encode())
+      rc.baseline_path = bfile
+      st = await H.deliverable_status(s, rc)
+      assert "background_site.ifc" not in st, st
+      Path(td, "result.ifc").write_text(BROKEN_IFC)
+      st2 = await H.deliverable_status(s, rc)
+      assert "result.ifc" in st2 and "background_site.ifc" not in st2, st2
+      rc.baseline_ok = False
+      st3 = await H.deliverable_status(s, rc)
+      assert "result.ifc" not in st3, st3
+      # failed snapshot -> ok False
+      class F(S):
+        async def exec(self, cmd, timeout_sec=120):
+          return {"exit_code": -1, "output": "", "timed_out": True}
+      d, ok2 = await H.snapshot_ex(F(), [])
+      assert d == {} and ok2 is False
+      _, ok3 = await H.snapshot_ex(s, [])
+      assert ok3 is True
+    finally:
+      H.BASELINE_FILE = orig
+  src = SRC
+  assert "snapshot_works" not in src
+  assert "r.baseline, snap_ok = await snapshot_ex(session, r.hints)" in src
+  print("[PASS] 21 recon stores the baseline in a file; deliverable_status reads it; untrusted baseline skips root; failed snapshot flagged without a rerun")
+
+
+# 22. symlink key mismatch
+def test_22_symlink_key() -> None:
+  with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other:
+    target = Path(other, "real_input.ifc")
+    target.write_text(BROKEN_IFC)
+    link = Path(td, "background_link.ifc")
+    os.symlink(target, link)
+    import hashlib
+    key = os.path.join(os.path.realpath(td), "background_link.ifc")
+    bf = Path(other, "b.json")
+    bf.write_text(json.dumps({key: hashlib.sha256(target.read_bytes()).hexdigest()[:16]}))
+    out = _status_args(td, ["PLE_BASELINE_FILE:" + str(bf)])
+    assert "background_link.ifc" not in out, out
+  print("[PASS] 22 unchanged symlinked root input matched by its snapshot key (not the resolved target)")
+
+
+# 23. hygiene wrapper for a single file; crashed child reported as advisory
+def test_23_hygiene_single_and_crash() -> None:
+  with tempfile.TemporaryDirectory() as td:
+    slow = Path(td, "slow.json")
+    slow.write_text('{"a": 1}' + " " * 100000)
+    script = H.HYGIENE_SCRIPT.replace("def scan_file(label, name, data):", "def scan_file(label, name, data):\n    import time as _t\n    if 'slow.json' in label:\n        _t.sleep(30)", 1)
+    env = dict(os.environ, PLE_HYGIENE_BUDGET_SEC="5", PLE_HYGIENE_FILE_SEC="5")
+    t0 = __import__("time").monotonic()
+    r = subprocess.run([sys.executable, "-c", script, json.dumps([str(slow)]), td], capture_output=True, text=True, timeout=60, env=env)
+    assert "slow.json: hygiene check timed out" in r.stdout, r.stdout + r.stderr
+    assert __import__("time").monotonic() - t0 < 20
+    crash = H.HYGIENE_SCRIPT.replace("def scan_file(label, name, data):", "def scan_file(label, name, data):\n    import os as _o\n    if 'crash.json' in label:\n        _o._exit(137)", 1)
+    Path(td, "crash.json").write_text('{"a": 1}')
+    Path(td, "bad.json").write_text('{"a":')
+    r2 = subprocess.run([sys.executable, "-c", crash, json.dumps([str(Path(td, "crash.json")), str(Path(td, "bad.json"))]), td], capture_output=True, text=True, timeout=60)
+    assert "crash.json: hygiene check crashed (exit 137)" in r2.stdout, r2.stdout
+    assert "SYNTAX ERROR" in r2.stdout and "bad.json" in r2.stdout, r2.stdout
+    assert not H.has_det_error("HYGIENE: x/crash.json: hygiene check crashed (exit 137); inspect this file manually")
+  print("[PASS] 23 single-file hygiene uses the per-file budget; crashed child reported with an advisory (non-blocking) line")
+
+
+# 24. aggressive compaction when the tail starts with a user message
+def test_24_tail_user() -> None:
+  msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "TASK"}]
+  for i in range(8):
+    msgs.append({"role": "assistant", "content": f"a{i}", "tool_calls": [{"id": f"c{i}"}]})
+    msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "r" * 500})
+  msgs.append({"role": "user", "content": "directive"})
+  msgs.append({"role": "assistant", "content": "a9"})
+  msgs.append({"role": "user", "content": "fix prompt"})
+  H._compact_aggressive(msgs)
+  roles = [m["role"] for m in msgs]
+  assert not any(roles[i] == "user" and roles[i + 1] == "user" for i in range(len(roles) - 1)), roles
+  print("[PASS] 24 aggressive compaction: no consecutive user turns when the tail starts with a user message:", roles)
+
+
 def main() -> None:
   test_1_root_deliverables()
   test_2_path_re()
@@ -489,6 +626,11 @@ def main() -> None:
   asyncio.run(test_17_token_floor_post_compaction())
   asyncio.run(test_18_char_hysteresis())
   test_19_hygiene_isolation()
+  test_20_baseline_file()
+  asyncio.run(test_21_recon_writes_baseline_once())
+  test_22_symlink_key()
+  test_23_hygiene_single_and_crash()
+  test_24_tail_user()
   print("V3.12 SUITE: all passed")
 
 

@@ -856,7 +856,7 @@ import os, sys, json, re, zipfile, csv, io
 # v3.12 r2: the parent process checks each target in its own child process with a per-file time limit, so a
 # slow check on one huge file (e.g. ifcopenshell express validation) cannot swallow the findings of the
 # other files when the outer exec timeout kills the script. No check is skipped.
-if os.environ.get("PLE_HYGIENE_CHILD") != "1" and len(json.loads(sys.argv[1])) > 1:
+if os.environ.get("PLE_HYGIENE_CHILD") != "1" and len(json.loads(sys.argv[1])) >= 1:
     import subprocess, time
     _paths = json.loads(sys.argv[1])
     def _sz(_q):
@@ -901,6 +901,9 @@ if os.environ.get("PLE_HYGIENE_CHILD") != "1" and len(json.loads(sys.argv[1])) >
             except Exception as _e:
                 _hyg.append("HYGIENE: %s: hygiene check error %s: %s" % (_p, type(_e).__name__, _e))
                 continue
+            if _r.returncode != 0:
+                # advisory only: a crashed hygiene child (e.g. OOM) must not become a hard deterministic failure
+                _hyg.append("HYGIENE: %s: hygiene check crashed (exit %d); inspect this file manually" % (_p, _r.returncode))
             for _ln in _out.splitlines():
                 if _ln.startswith("hygiene checked: "):
                     _v = _ln[len("hygiene checked: "):]
@@ -1438,6 +1441,31 @@ if not seen:
 '''
 
 
+BASELINE_FILE = "/tmp/ple_baseline.json"
+
+
+async def snapshot_ex(session: Session, hints: list[str]) -> tuple[dict[str, dict[str, Any]], bool]:
+  """Like snapshot(), plus a flag telling whether the snapshot actually ran and printed a JSON object."""
+  wd = session.workdir
+  roots = [wd] + [p for p in ("/filesystem", "/app") if p != wd]
+  cmd = (
+      "python3 -c " + shlex.quote(SNAPSHOT_SCRIPT) + " " + shlex.quote(json.dumps(hints))
+      + " " + " ".join(shlex.quote(x) for x in roots)
+  )
+  try:
+    res = await session.exec(cmd + " 2>/dev/null", timeout_sec=180)
+    if res.get("timed_out") or res.get("exit_code") not in (0, None):
+      return {}, False
+    data = json.loads(str(res.get("output") or "").strip() or "null")
+    if isinstance(data, dict):
+      return data, True
+    return {}, False
+  except Cancelled:
+    raise
+  except Exception:
+    return {}, False
+
+
 async def snapshot(session: Session, hints: list[str]) -> dict[str, dict[str, Any]]:
   """Hash deliverable-candidate files in the task container (baseline at recon, compared later)."""
   wd = session.workdir
@@ -1454,23 +1482,6 @@ async def snapshot(session: Session, hints: list[str]) -> dict[str, dict[str, An
     raise
   except Exception:
     return {}
-
-
-async def snapshot_works(session: Session, hints: list[str]) -> bool:
-  """True if the snapshot script runs and prints a JSON object (used to trust an empty baseline)."""
-  wd = session.workdir
-  roots = [wd] + [p for p in ("/filesystem", "/app") if p != wd]
-  cmd = (
-      "python3 -c " + shlex.quote(SNAPSHOT_SCRIPT) + " " + shlex.quote(json.dumps(hints))
-      + " " + " ".join(shlex.quote(x) for x in roots)
-  )
-  try:
-    res = await session.exec(cmd + " 2>/dev/null", timeout_sec=180)
-    return isinstance(json.loads(str(res.get("output") or "").strip() or "null"), dict)
-  except Cancelled:
-    raise
-  except Exception:
-    return False
 
 
 def baseline_summary(baseline: dict[str, dict[str, Any]]) -> str:
@@ -1543,6 +1554,7 @@ class Recon:
     self.mcp_catalog = ""
     self.baseline: dict[str, dict[str, Any]] = {}
     self.baseline_ok = False
+    self.baseline_path = ""
     self.baseline_summary = ""
 
 
@@ -1557,10 +1569,21 @@ async def recon(session: Session) -> Recon:
   r.tools = clip(str(res.get("output") or ""), 3_000)
   r.hints = deliverable_hints(session.instruction)
   r.validators = discover_validators(r.index)
-  r.baseline = await snapshot(session, r.hints)
-  # An empty baseline is ambiguous (no candidate files, or the snapshot failed). Treat it as usable only
-  # when the snapshot script itself succeeds now; otherwise the root fallback keeps its legacy behaviour.
-  r.baseline_ok = bool(r.baseline) or await snapshot_works(session, r.hints)
+  r.baseline, snap_ok = await snapshot_ex(session, r.hints)
+  # v3.12 r3: the snapshot's own success flag decides; no second snapshot run (which could time out again).
+  r.baseline_ok = snap_ok
+  if snap_ok:
+    try:
+      payload = json.dumps({p: i.get("h") for p, i in r.baseline.items()}).encode("utf-8")
+      w = await session.write_bytes(BASELINE_FILE, payload)
+      if isinstance(w, dict) and w.get("ok") is False:
+        r.baseline_ok = False
+      else:
+        r.baseline_path = BASELINE_FILE
+    except Cancelled:
+      raise
+    except Exception:
+      r.baseline_ok = False
   r.baseline_summary = baseline_summary(r.baseline)
   catalog = []
   for s in session.mcp_servers:
@@ -2175,18 +2198,39 @@ for r in roots:
 # recon baseline (passed as a trailing "PLE_BASELINE:<json {realpath: sha256[:16]}>" argument). Read-only
 # inputs shipped in the workdir root (task files, background IFCs, templates) are skipped, so a broken
 # input can never block PASS. Without a baseline argument every root file is inspected (legacy call).
+# v3.12 r3: the baseline is passed as "PLE_BASELINE_FILE:<path>" (a JSON file written once by recon), so a
+# large baseline cannot exceed the per-argument limit (MAX_ARG_STRLEN, 128 KiB). "PLE_BASELINE_SKIP" disables
+# the root fallback (untrusted baseline: v3.9 behaviour). "PLE_BASELINE:<json>" is still accepted.
 _baseline = None
+_root_skip = False
 for _a in sys.argv[1:]:
-    if _a.startswith("PLE_BASELINE:"):
+    if _a == "PLE_BASELINE_SKIP":
+        _root_skip = True
+    elif _a.startswith("PLE_BASELINE_FILE:"):
+        try:
+            with open(_a[len("PLE_BASELINE_FILE:"):]) as _fh:
+                _baseline = json.load(_fh)
+        except Exception:
+            _root_skip = True
+    elif _a.startswith("PLE_BASELINE:"):
         try:
             _baseline = json.loads(_a[len("PLE_BASELINE:"):])
         except Exception:
-            _baseline = None
+            _root_skip = True
 
 def _root_delivered(p):
+    if _root_skip:
+        return False
     if not isinstance(_baseline, dict):
         return True
-    prev = _baseline.get(os.path.realpath(p))
+    # snapshot keys are <realpath(root)>/<name>, so a symlinked file keeps its own name
+    _k = os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))
+    if _k in _baseline:
+        prev = _baseline[_k]
+    elif p in _baseline:
+        prev = _baseline[p]
+    else:
+        prev = _baseline.get(os.path.realpath(p))
     if prev is None:
         return True
     try:
@@ -2212,9 +2256,8 @@ if not seen:
 async def deliverable_status(session: Session, rc: Recon) -> str:
   wd = session.workdir
   roots = [wd] + [p for p in ("/filesystem", "/app") if p != wd]
-  base_arg = ""
-  if rc.baseline_ok:
-    base_arg = " " + shlex.quote("PLE_BASELINE:" + json.dumps({p: i.get("h") for p, i in rc.baseline.items()}))
+  # v3.12 r3: untrusted baseline -> skip the root fallback (v3.9 behaviour) instead of scanning all root inputs
+  base_arg = " " + shlex.quote("PLE_BASELINE_FILE:" + rc.baseline_path if rc.baseline_ok and rc.baseline_path else "PLE_BASELINE_SKIP")
   cmd = (
       "python3 -c " + shlex.quote(STATUS_SCRIPT) + " " + shlex.quote(json.dumps(rc.hints))
       + " " + " ".join(shlex.quote(x) for x in roots) + base_arg
@@ -2746,7 +2789,8 @@ def _compact_aggressive(messages: list[dict[str, Any]]) -> int:
   head = messages[:2]  # system + initial user task
   # Find a safe tail cut point that does not orphan role=="tool" messages
   tail_start = max(2, len(messages) - 4)
-  while tail_start > 2 and messages[tail_start].get("role") == "tool":
+  # v3.12 r3: also step back over user turns so the kept tail never starts with a user message right after messages[1]
+  while tail_start > 2 and messages[tail_start].get("role") in ("tool", "user"):
     tail_start -= 1
   if tail_start > 2:
     dropped = messages[2:tail_start]
