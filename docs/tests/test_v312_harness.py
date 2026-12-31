@@ -215,6 +215,259 @@ async def test_9_compaction_hysteresis() -> None:
     H.PROMPT_TOKEN_COMPACT_THRESHOLD, H.CONTEXT_CHARS = orig_t, orig_c
 
 
+
+# ---------------- round 2 (Gemini Neon) ----------------
+
+def _baseline_arg(root: str, files: list[str]) -> str:
+  import hashlib
+  d = {}
+  for f in files:
+    p = os.path.realpath(os.path.join(root, f))
+    d[p] = hashlib.sha256(Path(p).read_bytes()).hexdigest()[:16]
+  return "PLE_BASELINE:" + json.dumps(d)
+
+
+def status_script_base(hints: list[str], root: str, base: str | None) -> str:
+  args = [sys.executable, "-c", H.STATUS_SCRIPT, json.dumps(hints), root]
+  if base is not None:
+    args.append(base)
+  r = subprocess.run(args, capture_output=True, text=True, timeout=120)
+  return r.stdout + r.stderr
+
+
+BROKEN_IFC = "ISO-10303-21;\nHEADER;\nENDSEC;\n#1=IFCPROJECT(\nEND-ISO-10303-21;\n"
+
+
+# 10. (a) read-only input files in the workdir root are not inspected; delivered root files still are
+def test_10_root_inputs_ignored() -> None:
+  with tempfile.TemporaryDirectory() as td:
+    inp = Path(td, "background_site.ifc")
+    inp.write_text(BROKEN_IFC)
+    os.chmod(inp, 0o444)
+    Path(td, "task.md").write_text("# Task\nDeliver Memo_final.docx\n")
+    base = _baseline_arg(td, ["background_site.ifc", "task.md"])
+    legacy = status_script_base([], td, None)
+    out = status_script_base([], td, base)
+    assert "background_site.ifc" in legacy, legacy  # the v3.12 behaviour Gemini flagged
+    assert "background_site.ifc" not in out, out
+    assert "task.md" not in out, out
+    assert not H.has_det_error(out), out
+    # new root deliverable is still inspected
+    Path(td, "Memo_final.docx").write_bytes(b"PK\x05\x06" + b"\0" * 18)
+    out2 = status_script_base([], td, base)
+    assert "Memo_final.docx" in out2 and "background_site.ifc" not in out2, out2
+    # modified root file (was a template) is inspected
+    os.chmod(inp, 0o644)
+    inp.write_text(BROKEN_IFC + "\n#2=IFCSITE();\n")
+    out3 = status_script_base([], td, base)
+    assert "background_site.ifc" in out3, out3
+  print("[PASS] 10 broken read-only root input .ifc ignored with baseline; new/modified root deliverables still inspected")
+
+
+async def test_10b_deliverable_status_passes_baseline() -> None:
+  with tempfile.TemporaryDirectory() as td:
+    Path(td, "background_site.ifc").write_text(BROKEN_IFC)
+
+    class S:
+      workdir = td
+      cancelled = asyncio.Event()
+      async def exec(self, cmd, timeout_sec=120):
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout_sec)
+        return {"exit_code": r.returncode, "output": r.stdout + r.stderr}
+    s = S()
+    rc = H.Recon()
+    rc.baseline = await H.snapshot(s, rc.hints)
+    rc.baseline_ok = True
+    assert rc.baseline, rc.baseline
+    st = await H.deliverable_status(s, rc)
+    assert "background_site.ifc" not in st, st
+    Path(td, "result.ifc").write_text(BROKEN_IFC)
+    st2 = await H.deliverable_status(s, rc)
+    assert "result.ifc" in st2 and "background_site.ifc" not in st2, st2
+    assert H.has_det_error(st2), st2
+  print("[PASS] 10b deliverable_status passes the recon baseline; broken input ignored, broken new root deliverable flagged")
+
+
+# 11. (b) touching stacked buildings: decision recorded; DCSM DH_P1/RET touching pair stays flagged
+def _no_placement(t: str) -> str:
+  # _site_ifc puts the z offset both on the object placement and on the extrusion position, which the
+  # checker (correctly) composes, doubling z; drop the object placement so z is applied once, as in DCSM.
+  return t.replace("'BLD_A',$,$,#12,", "'BLD_A',$,$,$,").replace("'BLD_B',$,$,#42,", "'BLD_B',$,$,$,")
+
+
+def test_11_touching_kept() -> None:
+  touching = _diags(_no_placement(_site_ifc(0, 10, 10, 40, utm=False)))  # podium [0,10], tower [10,50]
+  assert any("IFC OVERLAP WARNING:" in x for x in touching), touching
+  gap = _diags(_no_placement(_site_ifc(0, 10, 12, 40, utm=False)))
+  assert not any("IFC OVERLAP WARNING:" in x for x in gap), gap
+  print("[PASS] 11 podium [0,10] + tower [10,50] (touching) stays flagged; a vertical gap is not flagged")
+
+
+# 12. (d) PATH_RE leading dots
+def test_12_leading_dots() -> None:
+  h = H.deliverable_hints("Deliver the memo as ...report.pdf now")
+  assert h == ["report.pdf"], h
+  h2 = H.deliverable_hints("Write output/site.v2.ifc and Memo.PDF; deliver ./out/model.ifc")
+  assert "output/site.v2.ifc" in h2 and "Memo.PDF" in h2 and "./out/model.ifc" in h2, h2
+  print("[PASS] 12 PATH_RE drops ellipsis dots, keeps multi-dot and ./ names:", h2)
+
+
+# 13. (e) MCP fixed tools precede bound tools; prefix stable across binds
+def test_13_mcp_prefix_stable() -> None:
+  class S:
+    workdir = "/tmp"
+    instruction = "spillway gate reservoir flood routing"
+    mcp_servers: list = []
+  rc = H.Recon()
+  rc.mcp = {"srv": type("C", (), {"tools": []})()}
+  t = H.Tools(S(), rc)
+  t.mcp_projected = True
+  names = [f"tool_{c}" for c in "zyxwvutsrqponmlkjihgfedcba"] + ["spillway_extra"]
+  for n in names:
+    t.mcp_native[n] = {"type": "function", "function": {"name": n, "parameters": {"type": "object"}}}
+  for n in names[:24]:
+    t._bind_one(n)
+  before = [s["function"]["name"] for s in t.specs(False)]
+  t.mcp_bind_tools({"names": ["spillway_extra"]})
+  after = [s["function"]["name"] for s in t.specs(False)]
+  assert "mcp_bind_tools" in before, before
+  assert before.index("mcp_bind_tools") < before.index("tool_z"), before
+  assert after[: len(before)] == before, (before, after)
+  assert after[len(before):] == ["spillway_extra"], after
+  print("[PASS] 13 MCP_CALL/MCP_SCHEMA/MCP_BIND precede bound tools; binding appends only at the tail")
+
+
+# 14. (f) fix prompt consistent with advisory unit-scale status; (i) docstring
+def test_14_fix_prompt_and_docstring() -> None:
+  assert "errors, unit-scale warnings, or geometry overlap warnings" not in SRC
+  assert "A UNIT SCALE WARNING is only a heuristic hint" in SRC
+  assert "branch v3.12-gate-fixes, not merged" not in SRC
+  print("[PASS] 14 fix prompt treats unit-scale as advisory; branch note removed from docstring")
+
+
+# 15. (g) contract PASS stdout is not scanned for det tokens; contract ERROR still blocks
+def test_15_contract_stdout() -> None:
+  ok = "CONTRACT VERIFICATION PASS: /tmp/ple_verify_all.py exited 0\nAll checks: no SYNTAX ERROR: found; FORMULA ERROR: none; IFC OVERLAP WARNING: none"
+  assert not H.has_det_error(ok), H.det_error_hits(ok)
+  bad = "CONTRACT VERIFICATION ERROR: /tmp/ple_verify_all.py exited 1\nSYNTAX ERROR: x"
+  assert H.has_det_error(bad)
+  mixed = "HYGIENE: SYNTAX ERROR: /w/a.json: invalid JSON\n" + ok
+  assert H.det_error_hits(mixed) == ["SYNTAX ERROR:"], H.det_error_hits(mixed)
+  print("[PASS] 15 tokens quoted in passing contract stdout ignored; real hygiene/contract errors still counted")
+
+
+# 16. (h) aggressive compaction does not create consecutive user messages
+def test_16_aggressive_merge() -> None:
+  msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "TASK"}]
+  for i in range(8):
+    msgs.append({"role": "assistant", "content": f"a{i}", "tool_calls": [{"id": f"c{i}"}]})
+    msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "r" * 500})
+  H._compact_aggressive(msgs)
+  roles = [m["role"] for m in msgs]
+  assert not any(roles[i] == "user" and roles[i + 1] == "user" for i in range(len(roles) - 1)), roles
+  assert "earlier conversation turns were dropped" in msgs[1]["content"], msgs[1]
+  assert msgs[2]["role"] != "tool", roles
+  print("[PASS] 16 aggressive compaction merges the drop notice into the initial user message:", roles)
+
+
+# 17. (c) compaction hysteresis
+async def _drive(prompt_seq, char_pad=0, steps=None):
+  with tempfile.TemporaryDirectory() as td:
+    big = Path(td) / "big.txt"
+    big.write_text("deliverable_path=/tmp/out.csv\n" + ("X" * 2000 + "\n") * 2)
+
+    class S:
+      workdir = td
+      instruction = ""
+      cancelled = asyncio.Event()
+      deadline = None
+      final_message = ""
+      logs: list[str] = []
+      async def log(self, m):
+        self.logs.append(m)
+      def time_left(self):
+        return None
+    s = S()
+    s.logs = []
+    rc = H.Recon()
+    tools = H.Tools(s, rc)
+    budget = H.Budget()
+    async def fake_read(path, *a, **k):
+      return big.read_text()
+    tools.read = fake_read
+    turn = {"n": 0}
+    n_steps = steps or len(prompt_seq)
+
+    class M:
+      async def chat(self, messages, specs, deadline):
+        turn["n"] += 1
+        n = turn["n"]
+        budget.add({"prompt_tokens": prompt_seq[min(n, len(prompt_seq)) - 1], "completion_tokens": 5})
+        if n < n_steps:
+          return {"content": f"s{n}", "tool_calls": [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": str(big), "start_line": n})}}], "finish": "tool_calls"}
+        return {"content": "done", "tool_calls": [], "finish": "stop"}
+    agent = H.Agent(s, M(), tools, budget)
+    await agent.run([{"role": "system", "content": "S"}, {"role": "user", "content": "T"}], True, None, "work")
+    return s.logs
+
+
+async def test_17_token_floor_post_compaction() -> None:
+  orig = (H.PROMPT_TOKEN_COMPACT_THRESHOLD, H.CONTEXT_CHARS, H.TOK_COMPACT_CEILING)
+  try:
+    H.CONTEXT_CHARS = 50_000_000
+    H.PROMPT_TOKEN_COMPACT_THRESHOLD = 820_000
+    # Phase A: prompt reaches 905K and stays there. Compaction happens once it has old tool results to shrink;
+    # afterwards the floor is the post-compaction prompt (905K), ceiling min(1005K, 950K) = 950K, so no repeats.
+    seq = [100_000] + [905_000] * 14
+    logs = await _drive(seq)
+    comp = [l for l in logs if "proactively compacted context (prompt_tokens=" in l]
+    assert len(comp) == 1, comp
+    # Phase B: the prompt then climbs to 960K (> 950K ceiling, below floor+100K = 1005K): must compact again.
+    seq = [100_000] + [905_000] * 14 + [960_000] * 2
+    logs = await _drive(seq)
+    comp = [l for l in logs if "proactively compacted context (prompt_tokens=" in l]
+    assert any("prompt_tokens=960000" in l for l in comp), comp
+    assert H.TOK_COMPACT_CEILING <= 950_000
+    print(f"[PASS] 17 token hysteresis: floor taken from the post-compaction prompt; ceiling capped at 950K ({len(comp)} compactions in phase B)")
+  finally:
+    H.PROMPT_TOKEN_COMPACT_THRESHOLD, H.CONTEXT_CHARS, H.TOK_COMPACT_CEILING = orig
+
+
+async def test_18_char_hysteresis() -> None:
+  orig = (H.PROMPT_TOKEN_COMPACT_THRESHOLD, H.CONTEXT_CHARS, H.CHAR_COMPACT_HYSTERESIS)
+  try:
+    H.PROMPT_TOKEN_COMPACT_THRESHOLD = 0
+    H.CONTEXT_CHARS = 10_000
+    H.CHAR_COMPACT_HYSTERESIS = 250_000
+    logs = await _drive([100] * 30, steps=30)
+    comp = [l for l in logs if "proactively compacted context (chars=" in l]
+    assert 1 <= len(comp) <= 2, comp
+    H.CHAR_COMPACT_HYSTERESIS = 0
+    logs0 = await _drive([100] * 30, steps=30)
+    comp0 = [l for l in logs0 if "proactively compacted context (chars=" in l]
+    assert len(comp0) > len(comp), (comp, comp0)
+    print(f"[PASS] 18 char hysteresis: {len(comp)} char-triggered compaction(s) over 30 steps above CONTEXT_CHARS (without hysteresis: {len(comp0)})")
+  finally:
+    H.PROMPT_TOKEN_COMPACT_THRESHOLD, H.CONTEXT_CHARS, H.CHAR_COMPACT_HYSTERESIS = orig
+
+
+# 19. (j) hygiene: per-file isolation keeps other files' findings when one check is slow
+def test_19_hygiene_isolation() -> None:
+  with tempfile.TemporaryDirectory() as td:
+    slow = Path(td, "slow.json")
+    slow.write_text('{"a": 1}' + " " * 100000)
+    Path(td, "bad.json").write_text('{"a":')
+    Path(td, "bad.xlsx").write_bytes(b"not a zip")
+    script = H.HYGIENE_SCRIPT.replace("def scan_file(label, name, data):", "def scan_file(label, name, data):\n    import time as _t\n    if 'slow.json' in label:\n        _t.sleep(30)", 1)
+    env = dict(os.environ, PLE_HYGIENE_BUDGET_SEC="6", PLE_HYGIENE_FILE_SEC="6")
+    r = subprocess.run([sys.executable, "-c", script, json.dumps([str(slow), str(Path(td, "bad.json")), str(Path(td, "bad.xlsx"))]), td], capture_output=True, text=True, timeout=60, env=env)
+    out = r.stdout
+    assert "SYNTAX ERROR" in out and "bad.json" in out, out
+    assert "CORRUPT FILE ERROR" in out and "bad.xlsx" in out, out
+    assert "slow.json: hygiene check timed out" in out, out
+  print("[PASS] 19 hygiene: a slow file check is cut per file; other files' errors still reported")
+
+
 def main() -> None:
   test_1_root_deliverables()
   test_2_path_re()
@@ -225,6 +478,17 @@ def main() -> None:
   test_7_reviewer_instruction()
   test_8_postfix_guard()
   asyncio.run(test_9_compaction_hysteresis())
+  test_10_root_inputs_ignored()
+  asyncio.run(test_10b_deliverable_status_passes_baseline())
+  test_11_touching_kept()
+  test_12_leading_dots()
+  test_13_mcp_prefix_stable()
+  test_14_fix_prompt_and_docstring()
+  test_15_contract_stdout()
+  test_16_aggressive_merge()
+  asyncio.run(test_17_token_floor_post_compaction())
+  asyncio.run(test_18_char_hysteresis())
+  test_19_hygiene_isolation()
   print("V3.12 SUITE: all passed")
 
 

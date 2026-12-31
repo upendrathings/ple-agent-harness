@@ -2,7 +2,7 @@
 
 Flow for each task:
 
-v3.12 adds (branch v3.12-gate-fixes, not merged): STATUS_SCRIPT inspects root-level
+v3.12 adds: STATUS_SCRIPT inspects root-level
 deliverables (dead pass loop), PATH_RE case-insensitive and multi-dot names,
 UNIT SCALE WARNING demoted to advisory (false-positives on metric site models in
 survey/UTM coordinates), IFC overlap ignores pairs separated vertically,
@@ -134,6 +134,10 @@ WRAP_UP_SEC = _env_float("PLE_WRAP_UP_SEC", 150)
 REQUEST_TIMEOUT = _env_float("PLE_REQUEST_TIMEOUT", 1700)
 STREAM_IDLE_TIMEOUT = _env_float("PLE_STREAM_IDLE_TIMEOUT", 900)
 PROMPT_TOKEN_COMPACT_THRESHOLD = _env_int("PLE_PROMPT_TOKEN_COMPACT_THRESHOLD", 820_000)
+# v3.12 r2: hysteresis ceiling never exceeds 950K prompt tokens (model window 1,048,576)
+TOK_COMPACT_CEILING = _env_int("PLE_TOK_COMPACT_CEILING", 950_000)
+# v3.12 r2: after a char-triggered compaction, compact again only once the context grew by this many chars
+CHAR_COMPACT_HYSTERESIS = _env_int("PLE_CHAR_COMPACT_HYSTERESIS", 250_000)
 MCP_PROJECT_TOP_N = _env_int("PLE_MCP_PROJECT_TOP_N", 30)
 MCP_NATIVE_CAP = _env_int("PLE_MCP_NATIVE_CAP", 40)
 CONTRACT_VERIFY_PATH = "/tmp/ple_verify_all.py"
@@ -830,7 +834,7 @@ def clip(text: str, limit: int) -> str:
   return text[:head] + f"\n... [{len(text) - limit} characters omitted] ...\n" + text[-tail:]
 
 
-PATH_RE = re.compile(r"(/?(?:[\w.\-]+/)*[\w.\-]*[\w\-]\.(?:zip|docx|xlsx|pptx|pdf|md|txt|csv|json|py|ifc|dxf|eml))\b", re.I)
+PATH_RE = re.compile(r"((?:\./)?/?(?:[\w.\-]+/)*(?!\.)[\w.\-]*[\w\-]\.(?:zip|docx|xlsx|pptx|pdf|md|txt|csv|json|py|ifc|dxf|eml))\b", re.I)
 DELIVER_WORDS = re.compile(r"deliver|output|write|save|submit|return|produce|named|file[d]? |create|issue", re.I)
 
 
@@ -849,13 +853,90 @@ def deliverable_hints(instruction: str) -> list[str]:
 
 HYGIENE_SCRIPT = r'''
 import os, sys, json, re, zipfile, csv, io
+# v3.12 r2: the parent process checks each target in its own child process with a per-file time limit, so a
+# slow check on one huge file (e.g. ifcopenshell express validation) cannot swallow the findings of the
+# other files when the outer exec timeout kills the script. No check is skipped.
+if os.environ.get("PLE_HYGIENE_CHILD") != "1" and len(json.loads(sys.argv[1])) > 1:
+    import subprocess, time
+    _paths = json.loads(sys.argv[1])
+    def _sz(_q):
+        try:
+            return os.path.getsize(_q)
+        except OSError:
+            return 0
+    _paths = sorted(_paths, key=_sz)  # cheap files first, so a huge slow file cannot use up their time
+    _src = None
+    try:
+        _cmd = open("/proc/%d/cmdline" % os.getpid(), "rb").read().split(b"\0")
+        if b"-c" in _cmd:
+            _src = _cmd[_cmd.index(b"-c") + 1].decode("utf-8")
+    except Exception:
+        _src = None
+    if _src:
+        _budget = float(os.environ.get("PLE_HYGIENE_BUDGET_SEC", "165"))
+        _per = float(os.environ.get("PLE_HYGIENE_FILE_SEC", "165"))
+        _t0 = time.monotonic()
+        _checked, _hyg, _tail = [], [], []
+        _env = dict(os.environ, PLE_HYGIENE_CHILD="1")
+        for _p in _paths:
+            _left = _budget - (time.monotonic() - _t0)
+            if _left <= 2:
+                _hyg.append("HYGIENE: %s: hygiene check not run (time budget exhausted); inspect manually" % _p)
+                continue
+            try:
+                _r = subprocess.run(
+                    [sys.executable, "-c", _src, json.dumps([_p])] + sys.argv[2:],
+                    capture_output=True, text=True, timeout=max(2.0, min(_per, _left)), env=_env,
+                )
+                _out = (_r.stdout or "") + (_r.stderr or "")
+            except subprocess.TimeoutExpired as _te:
+                _part = _te.stdout or b""
+                if isinstance(_part, bytes):
+                    _part = _part.decode("utf-8", "replace")
+                for _ln in _part.splitlines():
+                    if _ln.startswith("HYGIENE: ") and _ln not in _hyg:
+                        _hyg.append(_ln)
+                _hyg.append("HYGIENE: %s: hygiene check timed out (partial output above, if any); inspect this file manually" % _p)
+                continue
+            except Exception as _e:
+                _hyg.append("HYGIENE: %s: hygiene check error %s: %s" % (_p, type(_e).__name__, _e))
+                continue
+            for _ln in _out.splitlines():
+                if _ln.startswith("hygiene checked: "):
+                    _v = _ln[len("hygiene checked: "):]
+                    if _v != "(no tabular/zip deliverables yet)":
+                        _checked.append(_v)
+                elif _ln.startswith("HYGIENE: "):
+                    if _ln not in _hyg:
+                        _hyg.append(_ln)
+                elif _ln.strip() and not _ln.startswith("hygiene: no placeholder"):
+                    _tail.append(_ln)
+        print("hygiene checked: " + (", ".join(_checked) if _checked else "(no tabular/zip deliverables yet)"))
+        for _ln in _hyg[:40]:
+            print(_ln)
+        if not _hyg:
+            print("hygiene: no placeholder or stale-archive issues found")
+        for _ln in _tail[:10]:
+            print(_ln)
+        sys.exit(0)
 paths = json.loads(sys.argv[1])
 roots = [os.path.realpath(r) for r in sys.argv[2:] if os.path.isdir(r)]
 TOK = re.compile(r"^(TBD|TODO|NaN|XXX+|\?\?\?|PLACEHOLDER|<[^>]*>|FILL[_ ]?IN)$", re.I)
 XL_ERR = re.compile(r"^#(REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!|NULL!|CALC!|SPILL!)$", re.I)
 NA = re.compile(r"^(N/A|NA|null|none|-)$", re.I)
 NUM = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*[%a-zA-Z/°]*$")
-issues = []
+class _IssueList(list):
+    # v3.12 r2: echo each finding immediately (flushed) so that if this check is killed by a timeout,
+    # the findings made so far are still in the captured output.
+    def append(self, x):
+        list.append(self, x)
+        try:
+            if os.environ.get("PLE_HYGIENE_CHILD") == "1":
+                print("HYGIENE: " + str(x), flush=True)
+        except Exception:
+            pass
+
+issues = _IssueList()
 
 def numlike(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) or (isinstance(v, str) and bool(NUM.match(v.strip())) and any(c.isdigit() for c in v))
@@ -1375,6 +1456,23 @@ async def snapshot(session: Session, hints: list[str]) -> dict[str, dict[str, An
     return {}
 
 
+async def snapshot_works(session: Session, hints: list[str]) -> bool:
+  """True if the snapshot script runs and prints a JSON object (used to trust an empty baseline)."""
+  wd = session.workdir
+  roots = [wd] + [p for p in ("/filesystem", "/app") if p != wd]
+  cmd = (
+      "python3 -c " + shlex.quote(SNAPSHOT_SCRIPT) + " " + shlex.quote(json.dumps(hints))
+      + " " + " ".join(shlex.quote(x) for x in roots)
+  )
+  try:
+    res = await session.exec(cmd + " 2>/dev/null", timeout_sec=180)
+    return isinstance(json.loads(str(res.get("output") or "").strip() or "null"), dict)
+  except Cancelled:
+    raise
+  except Exception:
+    return False
+
+
 def baseline_summary(baseline: dict[str, dict[str, Any]]) -> str:
   """Compact, stable description of shipped deliverable candidates and their hashes."""
   located = sorted((p, i) for p, i in baseline.items() if i.get("loc"))
@@ -1444,6 +1542,7 @@ class Recon:
     self.mcp: dict[str, MCP] = {}
     self.mcp_catalog = ""
     self.baseline: dict[str, dict[str, Any]] = {}
+    self.baseline_ok = False
     self.baseline_summary = ""
 
 
@@ -1459,6 +1558,9 @@ async def recon(session: Session) -> Recon:
   r.hints = deliverable_hints(session.instruction)
   r.validators = discover_validators(r.index)
   r.baseline = await snapshot(session, r.hints)
+  # An empty baseline is ambiguous (no candidate files, or the snapshot failed). Treat it as usable only
+  # when the snapshot script itself succeeds now; otherwise the root fallback keeps its legacy behaviour.
+  r.baseline_ok = bool(r.baseline) or await snapshot_works(session, r.hints)
   r.baseline_summary = baseline_summary(r.baseline)
   catalog = []
   for s in session.mcp_servers:
@@ -2069,10 +2171,39 @@ for r in roots:
         if os.path.basename(d).lower() in ("output", "outputs", "deliverables", "submission"):
             for f in sorted(files):
                 show(os.path.join(d, f))
+# v3.12 r2: root-level files are inspected only if they are delivered, i.e. new or modified since the
+# recon baseline (passed as a trailing "PLE_BASELINE:<json {realpath: sha256[:16]}>" argument). Read-only
+# inputs shipped in the workdir root (task files, background IFCs, templates) are skipped, so a broken
+# input can never block PASS. Without a baseline argument every root file is inspected (legacy call).
+_baseline = None
+for _a in sys.argv[1:]:
+    if _a.startswith("PLE_BASELINE:"):
+        try:
+            _baseline = json.loads(_a[len("PLE_BASELINE:"):])
+        except Exception:
+            _baseline = None
+
+def _root_delivered(p):
+    if not isinstance(_baseline, dict):
+        return True
+    prev = _baseline.get(os.path.realpath(p))
+    if prev is None:
+        return True
+    try:
+        import hashlib
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()[:16] != prev
+    except OSError:
+        return False
+
 for f in sorted(os.listdir(roots[0])) if roots else []:
     p = os.path.join(roots[0], f)
     if os.path.isfile(p) and f.lower().endswith((".docx", ".xlsx", ".pdf", ".zip", ".ifc", ".md", ".csv")) and p not in seen:
-        show(p)
+        if _root_delivered(p):
+            show(p)
 if not seen:
     print("(no deliverable files found yet)")
 '''
@@ -2081,9 +2212,12 @@ if not seen:
 async def deliverable_status(session: Session, rc: Recon) -> str:
   wd = session.workdir
   roots = [wd] + [p for p in ("/filesystem", "/app") if p != wd]
+  base_arg = ""
+  if rc.baseline_ok:
+    base_arg = " " + shlex.quote("PLE_BASELINE:" + json.dumps({p: i.get("h") for p, i in rc.baseline.items()}))
   cmd = (
       "python3 -c " + shlex.quote(STATUS_SCRIPT) + " " + shlex.quote(json.dumps(rc.hints))
-      + " " + " ".join(shlex.quote(x) for x in roots)
+      + " " + " ".join(shlex.quote(x) for x in roots) + base_arg
   )
   res = await session.exec(cmd + " 2>&1", timeout_sec=120)
   return clip(str(res.get("output") or ""), 8000)
@@ -2319,8 +2453,10 @@ class Tools:
     if self.rc.mcp:
       total_mcp = sum(len(c.tools) for c in self.rc.mcp.values())
       if self.mcp_projected:
-        tools += [self.mcp_native[n] for n in self.mcp_bound]
+        # v3.12 r2: fixed MCP tools first, bound tools appended after them, so binding a new tool only
+        # extends the tail of the tools array and the cached prompt prefix stays stable.
         tools += [MCP_CALL, MCP_SCHEMA, MCP_BIND]
+        tools += [self.mcp_native[n] for n in self.mcp_bound]
       elif 0 < total_mcp <= MCP_DIRECT_MAX_TOOLS:
         seen_names: set[str] = set(BUILTIN_TOOL_NAMES)
         for client in self.rc.mcp.values():
@@ -2615,9 +2751,21 @@ def _compact_aggressive(messages: list[dict[str, Any]]) -> int:
   if tail_start > 2:
     dropped = messages[2:tail_start]
     dropped_chars = size_of(dropped)
-    notice = {"role": "user", "content": f"[harness] {len(dropped)} earlier conversation turns were dropped to stay within the model context window. Continue from the current workspace state."}
-    messages[2:tail_start] = [notice]
-    removed += max(0, dropped_chars - len(notice["content"]))
+    notice_text = f"[harness] {len(dropped)} earlier conversation turns were dropped to stay within the model context window. Continue from the current workspace state."
+    # v3.12 r2: merge the notice into the initial user task message instead of inserting a second
+    # consecutive user message after it.
+    first = head[1] if len(head) > 1 else None
+    if first is not None and first.get("role") == "user" and isinstance(first.get("content"), str):
+      if notice_text not in first["content"]:
+        first["content"] = first["content"] + "\n\n" + notice_text
+      messages[2:tail_start] = []
+    elif first is not None and first.get("role") == "user" and isinstance(first.get("content"), list):
+      if not any(isinstance(b, dict) and b.get("text") == notice_text for b in first["content"]):
+        first["content"] = list(first["content"]) + [{"type": "text", "text": notice_text}]
+      messages[2:tail_start] = []
+    else:
+      messages[2:tail_start] = [{"role": "user", "content": notice_text}]
+    removed += max(0, dropped_chars - len(notice_text))
   return removed
 
 
@@ -2751,6 +2899,8 @@ class Agent:
     phase_start = self.steps
     last_tok_compact_call = self.budget.calls
     tok_compact_floor: int | None = None  # v3.12: prompt_tokens level after the last effective token-triggered compaction
+    tok_floor_pending = False  # v3.12 r2: capture the floor from the first prompt AFTER the compaction
+    char_compact_floor: int | None = None  # v3.12 r2: char size after the last effective char-triggered compaction
     while True:
       if self.s.cancelled.is_set():
         raise Cancelled()
@@ -2761,14 +2911,26 @@ class Agent:
       if self.budget.total > TOKEN_CAP * TOKEN_SOFT and label != "wrap":
         await self.s.log(f"{label}: token soft limit reached ({self.budget.total})")
         break
-      need_char_compact = size_of(messages) > CONTEXT_CHARS
+      if tok_floor_pending:
+        # last_prompt_tokens now reflects the prompt sent after the compaction
+        tok_floor_pending = False
+        tok_compact_floor = self.budget.last_prompt_tokens if self.budget.last_prompt_tokens >= PROMPT_TOKEN_COMPACT_THRESHOLD else None
+      cur_chars = size_of(messages)
+      need_char_compact = cur_chars > CONTEXT_CHARS and (
+          char_compact_floor is None or cur_chars >= char_compact_floor + CHAR_COMPACT_HYSTERESIS
+      )
+      if cur_chars <= CONTEXT_CHARS:
+        char_compact_floor = None
       need_tok_compact = (
           PROMPT_TOKEN_COMPACT_THRESHOLD > 0
           and self.budget.last_prompt_tokens >= PROMPT_TOKEN_COMPACT_THRESHOLD
           and self.budget.calls > last_tok_compact_call
           # hysteresis: after an effective compaction, wait until the prompt grew by another 100K tokens,
           # so a prompt that stays just above the threshold does not rewrite history on every step
-          and (tok_compact_floor is None or self.budget.last_prompt_tokens >= tok_compact_floor + 100_000)
+          and (
+              tok_compact_floor is None
+              or self.budget.last_prompt_tokens >= min(tok_compact_floor + 100_000, TOK_COMPACT_CEILING)
+          )
       )
       if need_char_compact or need_tok_compact:
         removed = compact(messages)
@@ -2777,7 +2939,10 @@ class Agent:
         if need_tok_compact:
           last_tok_compact_call = self.budget.calls
           if removed > 0:
-            tok_compact_floor = self.budget.last_prompt_tokens
+            tok_floor_pending = True  # captured at the top of the next iteration, after the next chat
+          # removed == 0 (nothing compactable yet): keep the previous floor; retried on the next call
+        if need_char_compact:
+          char_compact_floor = size_of(messages) if removed > 0 else cur_chars
         if removed > 0:
           reason = f"prompt_tokens={self.budget.last_prompt_tokens}" if need_tok_compact else f"chars={size_of(messages)}"
           await self.s.log(f"{label}: proactively compacted context ({reason}), removed {removed} chars")
@@ -2944,8 +3109,21 @@ DET_LINE_RES = (
 
 def det_error_hits(status: str) -> list[str]:
   """Deterministic error tokens present in a deliverable status (hard blockers only)."""
-  hits = [tok for tok in DET_ERROR_TOKENS if tok in status]
+  # v3.12 r2: stdout of a passing /tmp/ple_verify_all.py run is the contract's own report and may quote
+  # token-like words; it is not scanned. Output after CONTRACT VERIFICATION ERROR/timeout still counts.
+  scan_lines = []
+  in_pass_stdout = False
   for ln in status.splitlines():
+    if ln.startswith("CONTRACT VERIFICATION PASS:"):
+      in_pass_stdout = True
+      continue
+    if ln.startswith(("CONTRACT VERIFICATION ERROR:", "hygiene checked:", "New or modified real deliverable", "NO new or modified real deliverable")):
+      in_pass_stdout = False
+    if not in_pass_stdout:
+      scan_lines.append(ln)
+  scanned = "\n".join(scan_lines)
+  hits = [tok for tok in DET_ERROR_TOKENS if tok in scanned]
+  for ln in scan_lines:
     for rx, label in zip(DET_LINE_RES, ("CORRUPT ", "py_compile: FAIL")):
       if rx.search(ln) and label not in hits:
         hits.append(label)
@@ -3068,7 +3246,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     if missing:
       note += "Some required deliverables appear to be missing or are still unchanged shipped stubs/placeholders. Write every required deliverable to its exact path now.\n\n"
     if det_error:
-      note += "Deterministic deliverable checks flagged one or more errors, unit-scale warnings, or geometry overlap warnings in the status below. You MUST fix every deterministic error and warning before finishing.\n\n"
+      note += "Deterministic deliverable checks flagged one or more errors or geometry overlap warnings in the status below. You MUST fix every deterministic error and warning before finishing. A UNIT SCALE WARNING is only a heuristic hint: fix scaling only if the geometry is really mis-scaled (metric site models in survey/UTM coordinates legitimately have large coordinates).\n\n"
     work.append({"role": "user", "content": note + f"Deterministic deliverable status:\n{status}\n\nFix every gap cohesively in as few iterations as possible (prefer edit_file for targeted edits to existing files, batch related edits, and run one comprehensive build-and-verify script per pass), re-run your checks, and make sure each deliverable is written to its required path. Then reply with your updated summary."})
     summary = await agent.run(work, False, fix_until, f"fix{rounds}", final=True, watch=watch, phase_steps=FIX_MAX_STEPS) or summary
     if agent.last_error:
