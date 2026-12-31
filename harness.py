@@ -2,6 +2,12 @@
 
 Flow for each task:
 
+v3.10 adds: findings ledger (record_finding tool, append-only /tmp/ple_findings_ledger.jsonl
+that survives compaction), a deterministic requirement checklist extracted from the task
+prompt (questions, memo/letter elements such as signature, thresholds), and a
+pre-finalization coverage gate that reports COVERAGE GAP items in the hygiene status
+and review/fix prompts so omitted findings and conclusions are added before issue.
+
 v3.9 adds: dynamic native MCP tool-set projection for >40-tool servers (top-N
 task-relevant tools by TF-IDF overlap with the task prompt are bound natively
 with sanitized schemas; mcp_bind_tools binds more mid-run, capped at 40 native
@@ -166,6 +172,7 @@ Operating rules:
 - Verbatim catalogue/spec grounding: never invent component, material, product, or code IDs (or combinations of them). Every referenced ID must be copied verbatim from the task's provided reference tables, catalogues or specifications, and cross-checked against those sources in code before you write it.
 - Exhaustive requirement register: when the deliverables include a requirement/constraint register, enumerate every hard requirement from the specification with its exact values, units and source clause, rather than filing a partial sample.
 - Never modify or delete project input files. Stop background processes you started before finishing.
+- Findings ledger: whenever you establish a key value (computed or read from a record), a discrepancy between sources or records, a compliance result against a stated threshold or criterion, or a conclusion on a question the task asks, record it immediately with record_finding (kind, finding with units, source). The ledger at /tmp/ple_findings_ledger.jsonl survives context compaction. Before finishing, confirm every ledger entry and every item of the requirements checklist (below / in /tmp/ple_requirements_checklist.json) is stated explicitly in the deliverable file itself, including an explicit answer to each question asked and required document elements such as a signature/sign-off block for memos and letters.
 - When finished, reply with a concise final summary: each deliverable path, what it contains, key results and assumptions, and the checks you ran and their outcomes. The graders read this summary."""
 
 PLANNER = """You are the planning engineer. Inspect the task instruction and the project files (read-only: do not create, modify or delete anything) and produce a concise plan for the engineer who will do the work. Use as few tool calls as you need; the file index below already lists the project.
@@ -197,8 +204,9 @@ Verify independently and by execution. Do not trust the worker's own checker or 
 3. Anti-self-deception: NEVER trust a self-written checker's "0 errors", "0 clashes", or "PASS" printout without reading the checker script's code to confirm no checks are hardcoded, stubbed, skipped, or returning constant zeros. Always verify physical coordinate ranges, bounding boxes, and unit consistency directly on the generated deliverable file itself.
 4. Script deliverables: run each script exactly as the task's CLI contract specifies (same arguments, working directory and inputs), then open and inspect the artifact it generates.
 5. Write your OWN verification script under /tmp, derived directly from the task's written constraints and from any contract, worked-example or template documents (e.g. under docs/ or templates/). Use it to test geometry/clash/schema rules (e.g. intersections over all relevant element pairs, including background elements), formula and numeric validity, and exact contract diffs against the example or template where applicable.
-6. Package hygiene: scan CSV/JSON/XLSX deliverables for placeholder strings (TBD, TODO, NaN, XXX, and N/A in numeric columns). If a constraint register is required, confirm it covers every hard governing requirement and cites no superseded document. If a zip archive is a deliverable, confirm it was rebuilt after the final edit and is not older than the loose files it packages.
-7. If task application (MCP) tools are available: read the applications back and confirm every required side effect actually happened (e.g. filed documents, updated cases or work packages, logged records), and confirm each named deliverable file exists at the exact requested path and opens cleanly.
+6. Coverage gate (findings ledger + requirements checklist): read /tmp/ple_requirements_checklist.json and /tmp/ple_findings_ledger.jsonl (also quoted below when available) and open the deliverable files yourself. Every question in the checklist needs an explicit answer or conclusion in the deliverable; every ledger entry (key value, discrepancy, compliance result against a threshold, conclusion) must be stated explicitly in the deliverable with units and source; required document elements (e.g. a signature/sign-off block for memos and letters) must be present. Also check /tmp/ple_coverage_report.txt. If the status or report contains COVERAGE GAP, NEVER reply PASS; list each gap as a fix item. If the ledger is empty, reconstruct the key findings from the source records yourself and check they are carried into the deliverable.
+7. Package hygiene: scan CSV/JSON/XLSX deliverables for placeholder strings (TBD, TODO, NaN, XXX, and N/A in numeric columns). If a constraint register is required, confirm it covers every hard governing requirement and cites no superseded document. If a zip archive is a deliverable, confirm it was rebuilt after the final edit and is not older than the loose files it packages.
+8. If task application (MCP) tools are available: read the applications back and confirm every required side effect actually happened (e.g. filed documents, updated cases or work packages, logged records), and confirm each named deliverable file exists at the exact requested path and opens cleanly.
 
 Be efficient: combine your checks into one comprehensive verification script under /tmp rather than many tiny shell probes, and finish as soon as you have verified all deliverables.
 
@@ -1501,12 +1509,12 @@ MCP_CALL = fn("mcp_call", "Call a tool on one of the task's MCP servers. 'argume
 MCP_SCHEMA = fn("mcp_describe", "Show the full input schema of one MCP tool.", {"server": {"type": "string"}, "tool": {"type": "string"}}, ["tool"])
 STATUS = fn("deliverable_status", "List deliverable files currently present (paths, sizes), compare them with the recon baseline hashes (unchanged shipped stubs are flagged as not delivered), and run quick integrity and package-hygiene checks (zip integrity and freshness, python compile, office/pdf/ifc open, placeholder tokens).", {}, [])
 
-WORK_TOOLS = [SHELL, READ, WRITE, EDIT, IMAGE, STATUS]
+WORK_TOOLS = [SHELL, READ, WRITE, EDIT, IMAGE, STATUS]  # v3.10 appends RECORD_FINDING below
 READ_ONLY_TOOLS = [SHELL, READ, IMAGE, STATUS]
 
 BUILTIN_TOOL_NAMES = frozenset({
     "shell", "read_file", "read", "write_file", "write", "edit_file", "edit",
-    "list_files", "view_image", "deliverable_status", "mcp_call", "mcp_describe", "mcp_bind_tools",
+    "list_files", "view_image", "deliverable_status", "record_finding", "mcp_call", "mcp_describe", "mcp_bind_tools",
 })
 READ_ONLY_PARALLEL_TOOLS = frozenset({"read_file", "read", "list_files", "mcp_describe"})
 _MCP_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -2116,6 +2124,10 @@ async def delivery_report(session: Session, rc: Recon) -> tuple[str, list[str]]:
     raise
   except Exception as exc:
     lines.append(f"CONTRACT VERIFICATION ERROR: runner exception: {exc}")
+  if delivered:
+    cov = await run_coverage_gate(session, delivered)
+    if cov:
+      lines.append(cov)
   return "\n".join(lines), delivered
 
 
@@ -2366,6 +2378,10 @@ class Tools:
         base = await deliverable_status(self.s, self.rc)
         report, _ = await delivery_report(self.s, self.rc)
         return base + "\n" + report
+      if name == "record_finding":
+        if read_only:
+          return "error: this phase is read-only; findings can be recorded during work/fix phases"
+        return await self.record_finding(args)
       for client in self.rc.mcp.values():
         if any(t.get("name") == name for t in client.tools):
           if name in self.mcp_bound:
@@ -2430,6 +2446,23 @@ class Tools:
       n = 0
     sel = lines[s0 - 1 : (s0 - 1 + n) if n else None]
     return clip("\n".join(sel), TOOL_RESULT_CHARS) + f"\n[{path}: lines {s0}-{s0 + len(sel) - 1} of {len(lines)}]"
+
+  async def record_finding(self, args: dict[str, Any]) -> str:
+    finding = args.get("finding")
+    if not isinstance(finding, str) or not finding.strip():
+      return "error: 'finding' must be a non-empty string"
+    kind = str(args.get("kind") or "other").strip().lower()
+    if kind not in FINDING_KINDS:
+      kind = "other"
+    source = args.get("source")
+    source = source.strip() if isinstance(source, str) else ""
+    entry = {"kind": kind, "finding": " ".join(finding.split())[:600], "source": " ".join(source.split())[:240]}
+    res = await self.s.write_bytes(FINDINGS_LEDGER_PATH, (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8"), True)
+    if not res.get("ok"):
+      return f"error: could not append to findings ledger: {res.get('error')}"
+    data, _ = await self.s.read_bytes(FINDINGS_LEDGER_PATH)
+    n = len(parse_ledger(data.decode("utf-8", "replace") if data else ""))
+    return f"recorded F{n} [{kind}] in findings ledger ({n} entries). Make sure it is stated explicitly in the deliverable."
 
   async def write(self, path: str, content: Any, append: bool) -> str:
     if not path:
@@ -2872,6 +2905,13 @@ def context_block(session: Session, rc: Recon) -> str:
       "## Project file index (size in bytes, path)\n" + rc.index,
       "## Available tools in the container\n" + rc.tools,
   ]
+  reqs = getattr(rc, "requirements", None)
+  if reqs:
+    parts.append(
+        "## Requirements checklist extracted from the task prompt (also in " + REQUIREMENTS_PATH + ")\n"
+        + format_requirements(reqs)
+        + "\nEvery item must be explicitly addressed in the deliverable file (each question answered with an explicit conclusion, each element present, each threshold compared with a compliance verdict)."
+    )
   if rc.hints:
     parts.append("## File names in the instruction that look like deliverables (verify against the instruction)\n" + "\n".join(rc.hints))
   if rc.validators:
@@ -2908,7 +2948,346 @@ def _postfix_failure_summary(label: str, status: str) -> str:
   return f"{label}: FAILURE surfaced: tokens={hits}; " + clip(detail, 1500)
 
 
-DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:", "CORRUPT ", "py_compile: FAIL")
+
+# ---------------------------------------------------------------------------
+# v3.10: findings ledger, requirement checklist, pre-finalization coverage gate
+# ---------------------------------------------------------------------------
+FINDINGS_LEDGER_PATH = "/tmp/ple_findings_ledger.jsonl"
+REQUIREMENTS_PATH = "/tmp/ple_requirements_checklist.json"
+COVERAGE_REPORT_PATH = "/tmp/ple_coverage_report.txt"
+FINDING_KINDS = ("number", "discrepancy", "compliance", "conclusion", "requirement", "other")
+LEDGER_MAX_ENTRIES = 80
+LEDGER_MAX_CHARS = 7000
+
+RECORD_FINDING = fn(
+    "record_finding",
+    "Append one key finding to the run's findings ledger (/tmp/ple_findings_ledger.jsonl, outside the deliverables). "
+    "Call it as soon as you establish a key computed or read value, a discrepancy between sources, a compliance result "
+    "against a stated threshold, or a conclusion on a question the task asks. The ledger survives context compaction and "
+    "is checked against the deliverable before issue. Append-only: to correct an entry, append a corrected one.",
+    {
+        "kind": {"type": "string", "enum": list(FINDING_KINDS), "description": "Type of finding"},
+        "finding": {"type": "string", "description": "The finding as it should appear in the deliverable: value(s) with units, the discrepancy, the compliance verdict, or the conclusion"},
+        "source": {"type": "string", "description": "Where it comes from: document/sheet/table/clause or the computation"},
+    },
+    ["kind", "finding"],
+)
+WORK_TOOLS.append(RECORD_FINDING)
+
+_REQ_STOP = frozenset(
+    "the a an and or of to in for on with by is are be as at from that this it its into your you all any each must shall "
+    "should will can may not no if then than so do does use using used file files what which who whom whose where when why "
+    "how whether tell me my our we us i it they them their there here about also please put save make sure every one".split()
+)
+_INTERROGATIVE_RE = re.compile(r"^(?:whether|what|which|who|whom|whose|where|when|why|how|if)\b", re.I)
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[.?!;])\s+|\n+|,\s+(?:and\s+|or\s+)?(?=(?:whether|what|which|where|when|why|how)\b)|\s+and\s+(?=(?:whether|what|which|where|when|why|how)\b)", re.I)
+_DOC_FORM_RE = re.compile(r"\b(memo|memorandum|letter|report|narrative|transmittal)\b", re.I)
+_THRESHOLD_RE = re.compile(
+    r"\b(minimum|maximum|at least|at most|no more than|no less than|not exceed|shall not|must not|limit|threshold|tolerance|"
+    r"within|criteria|criterion|allowable|required)\b|[<>=]\s*\d|\d\s*%",
+    re.I,
+)
+_ELEMENT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bsignature|\bsign[- ]?off|\bsigned\b|\bseal(?:ed)?\b|\bstamp(?:ed)?\b", re.I),
+     "signature / sign-off block (name, role/firm, date, signature line)"),
+    (re.compile(r"\bdated\b|\bdate[d]?\s+(?:it|the)", re.I), "date line as specified"),
+    (re.compile(r"\bunits?\b", re.I), "units on every value"),
+    (re.compile(r"\b(cite|citation|reference|name the record|source)\b", re.I), "source/record cited for each value or claim"),
+    (re.compile(r"\bassumptions?\b", re.I), "assumptions stated"),
+    (re.compile(r"\brecommend", re.I), "explicit recommendation"),
+    (re.compile(r"\bexecutive summary\b", re.I), "executive summary"),
+]
+
+
+def _req_keywords(text: str, limit: int = 6) -> list[str]:
+  out: list[str] = []
+  for w in re.findall(r"[A-Za-z][A-Za-z0-9'\-]{2,}", text or ""):
+    lw = w.lower().strip("'-")
+    if len(lw) < 4 or lw in _REQ_STOP or lw in out:
+      continue
+    out.append(lw)
+    if len(out) >= limit:
+      break
+  return out
+
+
+def extract_requirements(instruction: str) -> list[dict[str, Any]]:
+  """Deterministic requirement checklist built from the task prompt.
+
+  Captures every question / interrogative clause the task asks, deliverable elements
+  (signature or sign-off for memo/letter-type documents, dates, units, citations), and
+  thresholds or limits stated in the prompt."""
+  text = str(instruction or "")
+  items: list[dict[str, Any]] = []
+  seen: set[str] = set()
+
+  def add(kind: str, body: str, check: str, **extra: Any) -> None:
+    key = kind + "|" + " ".join(body.lower().split())
+    if key in seen or len(items) >= 40:
+      return
+    seen.add(key)
+    item = {"id": f"R{len(items) + 1}", "kind": kind, "text": " ".join(body.split())[:260], "check": check}
+    item.update(extra)
+    items.append(item)
+
+  for raw in _CLAUSE_SPLIT_RE.split(text):
+    clause = (raw or "").strip(" \t-*•")
+    if len(clause) < 8:
+      continue
+    is_q = clause.endswith("?")
+    m = _INTERROGATIVE_RE.match(clause)
+    inner = None if (is_q or m) else re.search(r"\b(whether|what|which|where|when|why|how)\b", clause, re.I)
+    if is_q or m or inner:
+      if m and m.group(0).lower() == "if" and not is_q:
+        continue
+      if inner:
+        clause = clause[inner.start():]
+      add("question", clause, "explicit answer/conclusion", keywords=_req_keywords(clause))
+  doc_form = _DOC_FORM_RE.search(text)
+  if doc_form and not any(p.search(text) for p, _ in _ELEMENT_PATTERNS[:1]):
+    add("element", f"{doc_form.group(1).lower()} deliverable: include a signature / sign-off block", "signature", element="signature")
+  for pat, label in _ELEMENT_PATTERNS:
+    if pat.search(text):
+      element = "signature" if "signature" in label else ""
+      add("element", label, element or "presence", **({"element": element} if element else {"keywords": _req_keywords(label)}))
+  for sent in re.split(r"(?<=[.?!;])\s+|\n+", text):
+    s = (sent or "").strip()
+    if len(s) >= 8 and _THRESHOLD_RE.search(s) and re.search(r"\d", s):
+      add("threshold", s, "value compared against the threshold with a compliance verdict", keywords=_req_keywords(s))
+  return items
+
+
+def format_requirements(items: list[dict[str, Any]]) -> str:
+  if not items:
+    return "(no explicit questions, elements or thresholds extracted; still answer every request in the task explicitly)"
+  return "\n".join(f"- {it['id']} [{it['kind']}] {it['text']}" for it in items)
+
+
+def parse_ledger(text: str) -> list[dict[str, Any]]:
+  entries: list[dict[str, Any]] = []
+  for line in (text or "").splitlines():
+    line = line.strip()
+    if not line:
+      continue
+    try:
+      obj = json.loads(line)
+    except ValueError:
+      obj = {"kind": "other", "finding": line}
+    if isinstance(obj, dict) and str(obj.get("finding") or "").strip():
+      entries.append(obj)
+  return entries
+
+
+def format_ledger(entries: list[dict[str, Any]], limit: int = LEDGER_MAX_CHARS) -> str:
+  if not entries:
+    return "(findings ledger is empty: no findings were recorded with record_finding)"
+  lines = []
+  for i, e in enumerate(entries[-LEDGER_MAX_ENTRIES:], 1):
+    src = str(e.get("source") or "").strip()
+    lines.append(f"- F{i} [{e.get('kind') or 'other'}] {' '.join(str(e.get('finding')).split())}" + (f" (source: {' '.join(src.split())})" if src else ""))
+  return clip("\n".join(lines), limit)
+
+
+COVERAGE_SCRIPT = r'''
+import os, sys, json, re, zipfile, subprocess
+ledger_path, req_path, report_path = sys.argv[1], sys.argv[2], sys.argv[3]
+paths = json.loads(sys.argv[4])
+STOP = set("the a an and or of to in for on with by is are be as at from that this it its into your you all any each must shall should will can may not no if then than so do does use using used file files what which who whom whose where when why how whether tell me my our we us they them their there here about also please put save make sure every one source".split())
+
+def read(p):
+    try:
+        with open(p, "r", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+def xml_text(data):
+    s = data.decode("utf-8", "replace")
+    s = re.sub(r"</w:p>|</a:p>|</si>|</row>|</text:p>", "\n", s)
+    s = re.sub(r"<[^>]+>", " ", s)
+    return s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&apos;", "'")
+
+def file_text(p, depth=0):
+    low = p.lower()
+    try:
+        if low.endswith((".docx", ".xlsx", ".pptx", ".docm", ".xlsm")):
+            out = []
+            with zipfile.ZipFile(p) as z:
+                for n in sorted(z.namelist()):
+                    if n.endswith(".xml") and (n.startswith(("word/", "xl/", "ppt/slides/")) ):
+                        out.append(xml_text(z.read(n)))
+            return "\n".join(out)
+        if low.endswith(".pdf"):
+            r = subprocess.run(["pdftotext", "-layout", p, "-"], capture_output=True, timeout=60)
+            return r.stdout.decode("utf-8", "replace")
+        if low.endswith(".zip") and depth < 2:
+            out = []
+            with zipfile.ZipFile(p) as z:
+                for n in sorted(z.namelist())[:200]:
+                    if n.endswith("/"):
+                        continue
+                    data = z.read(n)
+                    if n.lower().endswith((".docx", ".xlsx", ".pptx", ".pdf", ".zip")):
+                        import tempfile
+                        with tempfile.NamedTemporaryFile(suffix=os.path.splitext(n)[1], delete=False) as tf:
+                            tf.write(data)
+                            tmp = tf.name
+                        try:
+                            out.append(file_text(tmp, depth + 1))
+                        finally:
+                            os.unlink(tmp)
+                    elif b"\x00" not in data[:2048]:
+                        out.append(data.decode("utf-8", "replace"))
+            return "\n".join(out)
+        with open(p, "rb") as fh:
+            data = fh.read(8_000_000)
+        if b"\x00" in data[:4096]:
+            return ""
+        return data.decode("utf-8", "replace")
+    except Exception as exc:
+        return ""
+
+texts = {}
+for p in paths:
+    if os.path.isfile(p):
+        texts[p] = file_text(p)
+blob = "\n".join(texts.values())
+norm = blob.lower().replace("\u2032", "'").replace("\u2019", "'")
+norm_nocomma = re.sub(r"(?<=\d),(?=\d{3}\b)", "", norm)
+words = set(re.findall(r"[a-z][a-z0-9'\-]{2,}", norm))
+
+def numbers(s):
+    s = re.sub(r"(?<=\d),(?=\d{3}\b)", "", s or "")
+    out = []
+    for m in re.findall(r"(?<![\w.])\d+(?:\.\d+)?", s):
+        if m not in out:
+            out.append(m)
+    return out
+
+def has_number(n):
+    cands = {n}
+    if "." in n:
+        cands.add(n.rstrip("0").rstrip("."))
+    else:
+        cands.add(n + ".0")
+    for c in cands:
+        if c and re.search(r"(?<![\d.])" + re.escape(c) + r"(?!\d)", norm_nocomma):
+            return True
+    return False
+
+def kw_cov(kws):
+    kws = [k for k in (kws or []) if k]
+    if not kws:
+        return 1.0, []
+    missing = [k for k in kws if k not in words and k.rstrip("s") not in words]
+    return 1.0 - len(missing) / len(kws), missing
+
+SIG = re.compile(r"signature|signed by|sign[- ]?off|\bsigned\b|prepared by|respectfully|sincerely|_{4,}|\bseal\b|\bstamp\b|approved by|submitted by", re.I)
+NONCOMP = re.compile(r"non[- ]?complian\w*|not compliant|does not meet|do not meet|fails? to meet|violat\w*|deficient|inadequate|insufficient|not satisfied|exceeds the (?:maximum|limit|allowable)|below the (?:minimum|required)", re.I)
+NEG = re.compile(r"\b(no|not|none|never|cannot|noncomplian\w*|violat\w*|exceed\w*|fails?|deficient|inadequate|insufficient)\b", re.I)
+NEG_DOC = re.compile(r"\b(no|not|none|never|cannot|noncomplian\w*|violat\w*|fails?|deficient|inadequate|insufficient)\b|does not|do not", re.I)
+COMPLY = re.compile(r"compl|noncompl|satisf|not meet|meets|exceed|violat|adequate|inadequate|deficient|insufficient|sufficient|below the|above the|within|pass|fail|short of|less than the (?:minimum|required)|does not", re.I)
+
+ledger = []
+for line in read(ledger_path).splitlines():
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        obj = {"kind": "other", "finding": line}
+    if isinstance(obj, dict) and str(obj.get("finding") or "").strip():
+        ledger.append(obj)
+try:
+    reqs = json.loads(read(req_path) or "[]")
+except ValueError:
+    reqs = []
+
+gaps, checked = [], 0
+lines = []
+if not texts:
+    lines.append("COVERAGE: no delivered files to check yet")
+else:
+    for i, e in enumerate(ledger[-80:], 1):
+        checked += 1
+        f = " ".join(str(e.get("finding")).split())
+        kind = str(e.get("kind") or "other")
+        nums = numbers(f)
+        missing_nums = [n for n in nums if not has_number(n)]
+        kws = [w for w in re.findall(r"[a-z][a-z0-9'\-]{3,}", f.lower()) if w not in STOP][:8]
+        cov, miss = kw_cov(kws)
+        why = ""
+        if missing_nums:
+            why = "value(s) " + ", ".join(missing_nums) + " not found in the deliverable"
+        elif not nums and cov < (0.6 if kind in ("conclusion", "discrepancy", "compliance") else 0.5):
+            why = "finding not stated (missing terms: " + ", ".join(miss[:6]) + ")"
+        elif kind == "compliance" and NONCOMP.search(f) and not NONCOMP.search(norm):
+            why = "the finding is a noncompliance verdict, but the deliverable never states a noncompliance"
+        elif kind in ("compliance", "conclusion") and NEG.search(f) and not NEG_DOC.search(norm):
+            why = "the finding is a negative/noncompliance verdict, but the deliverable has no such verdict language"
+        if why:
+            gaps.append(f"COVERAGE GAP: ledger F{i} [{kind}] \"{f[:200]}\" - {why}")
+    for it in reqs if isinstance(reqs, list) else []:
+        checked += 1
+        kind = it.get("kind")
+        txt = str(it.get("text") or "")
+        if it.get("element") == "signature":
+            if not SIG.search(blob):
+                gaps.append(f"COVERAGE GAP: checklist {it.get('id')} [element] {txt} - no signature/sign-off block found in the deliverable")
+            continue
+        if kind == "question":
+            cov, miss = kw_cov(it.get("keywords"))
+            if cov < 0.5:
+                gaps.append(f"COVERAGE GAP: checklist {it.get('id')} [question] \"{txt[:200]}\" - not explicitly addressed (missing terms: " + ", ".join(miss[:6]) + ")")
+        elif kind == "threshold":
+            nums = numbers(txt)
+            missing_nums = [n for n in nums if not has_number(n)]
+            if missing_nums:
+                gaps.append(f"COVERAGE GAP: checklist {it.get('id')} [threshold] \"{txt[:200]}\" - threshold value(s) " + ", ".join(missing_nums) + " not compared in the deliverable")
+    lines.append(f"COVERAGE CHECK: {checked} item(s) checked ({len(ledger)} ledger entries, {len(reqs) if isinstance(reqs, list) else 0} checklist items) against {len(texts)} delivered file(s)")
+    if not ledger:
+        lines.append("FINDINGS LEDGER EMPTY: no findings were recorded with record_finding; the reviewer must reconstruct key findings from the sources.")
+    lines.extend(gaps[:20])
+    if not gaps:
+        lines.append("COVERAGE OK: every ledger and checklist item checked is addressed in the deliverable")
+report = "\n".join(lines)
+try:
+    with open(report_path, "w") as fh:
+        fh.write(report + "\n")
+except OSError:
+    pass
+print(report)
+'''
+
+
+async def run_coverage_gate(session: Session, delivered: list[str]) -> str:
+  """Pre-finalization coverage gate: ledger + requirement checklist vs delivered files."""
+  try:
+    cmd = (
+        "python3 -c " + shlex.quote(COVERAGE_SCRIPT) + " " + shlex.quote(FINDINGS_LEDGER_PATH) + " "
+        + shlex.quote(REQUIREMENTS_PATH) + " " + shlex.quote(COVERAGE_REPORT_PATH) + " "
+        + shlex.quote(json.dumps(list(delivered)[:40]))
+    )
+    res = await session.exec(cmd + " 2>&1", timeout_sec=120)
+    return clip(str(res.get("output") or "").strip(), 5000)
+  except Cancelled:
+    raise
+  except Exception as exc:
+    return f"(coverage gate error: {exc})"
+
+
+async def read_ledger_text(session: Session) -> str:
+  try:
+    data, _ = await session.read_bytes(FINDINGS_LEDGER_PATH)
+    return format_ledger(parse_ledger(data.decode("utf-8", "replace") if data else ""))
+  except Cancelled:
+    raise
+  except Exception:
+    return "(findings ledger unavailable)"
+
+
+DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:", "COVERAGE GAP:", "CORRUPT ", "py_compile: FAIL")
 
 
 async def solve(session: Session) -> str:
@@ -2931,6 +3310,15 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
   tools = Tools(session, rc)
   agent = Agent(session, model, tools, budget)
   task = session.instruction
+  try:
+    rc.requirements = extract_requirements(task)
+    await session.write_bytes(REQUIREMENTS_PATH, json.dumps(rc.requirements, indent=1).encode("utf-8"), False)
+    await session.log(f"v3.10 requirements checklist: {len(rc.requirements)} item(s) extracted from the task prompt")
+  except Cancelled:
+    raise
+  except Exception as exc:
+    rc.requirements = []
+    await session.log(f"requirements checklist error: {exc}")
   ctx = context_block(session, rc)
   total = (session.deadline - session.started) if session.deadline else None
   long_task = total is None or total > 900
@@ -2992,6 +3380,8 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
             f"# Task\n{task}\n\n{ctx}\n\n# Engineer's final summary\n{summary}"
             f"\n\n# Deterministic deliverable status (including baseline comparison and package hygiene)\n{status}"
             "\n\n# Review procedure: the engineer's summary above is an untrusted claim. First inspect the original task, the raw deliverables on disk, the deterministic status, and /tmp/ple_verify_all.py (if present: audit whether it covers every hard constraint in the task)."
+            + "\n\n# Requirements checklist (from the task prompt)\n" + format_requirements(getattr(rc, "requirements", None) or [])
+            + "\n\n# Findings ledger recorded by the engineer (" + FINDINGS_LEDGER_PATH + ")\n" + await read_ledger_text(session)
             + (
                 "\n\n# Task application tools are available: read the applications back with the MCP tools and confirm "
                 "every required side effect happened, and that each named deliverable file exists at its exact path and opens."
@@ -3024,7 +3414,8 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       note += "Some required deliverables appear to be missing or are still unchanged shipped stubs/placeholders. Write every required deliverable to its exact path now.\n\n"
     if det_error:
       note += "Deterministic deliverable checks flagged one or more errors, unit-scale warnings, or geometry overlap warnings in the status below. You MUST fix every deterministic error and warning before finishing.\n\n"
-    work.append({"role": "user", "content": note + f"Deterministic deliverable status:\n{status}\n\nFix every gap cohesively in as few iterations as possible (prefer edit_file for targeted edits to existing files, batch related edits, and run one comprehensive build-and-verify script per pass), re-run your checks, and make sure each deliverable is written to its required path. Then reply with your updated summary."})
+    ledger_txt = await read_ledger_text(session)
+    work.append({"role": "user", "content": note + f"Deterministic deliverable status:\n{status}\n\n# Findings ledger\n{ledger_txt}\n\nIf the status lists COVERAGE GAP items, add each missing finding, conclusion, discrepancy, compliance verdict or document element explicitly to the deliverable file. Also make sure every findings-ledger entry and requirements-checklist item is stated explicitly in the deliverable.\n\nFix every gap cohesively in as few iterations as possible (prefer edit_file for targeted edits to existing files, batch related edits, and run one comprehensive build-and-verify script per pass), re-run your checks, and make sure each deliverable is written to its required path. Then reply with your updated summary."})
     summary = await agent.run(work, False, fix_until, f"fix{rounds}", final=True, watch=watch, phase_steps=FIX_MAX_STEPS) or summary
     if agent.last_error:
       break
@@ -3060,7 +3451,9 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
           "Final deterministic deliverable checks (including package hygiene) flagged errors that must be fixed before issue. "
           "Fix every deterministic error below in as few iterations as possible (prefer edit_file for targeted edits to existing files), re-run the checks, and make sure each deliverable is written to its required path."
           + (" Some required deliverables appear to be missing." if post_missing else "")
-          + f"\n\nDeterministic deliverable status:\n{post}\n\nThen reply with your updated summary."
+          + f"\n\nDeterministic deliverable status:\n{post}\n\n# Findings ledger\n{await read_ledger_text(session)}"
+          + "\n\nIf the status lists COVERAGE GAP items, add each missing item explicitly to the deliverable file."
+          + "\n\nThen reply with your updated summary."
       )})
       summary = await agent.run(work, False, fix_until, f"fix{rounds}", final=True, watch=watch, phase_steps=FIX_MAX_STEPS) or summary
       rep_status = await deliverable_status(session, rc)
