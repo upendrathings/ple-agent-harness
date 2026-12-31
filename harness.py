@@ -1,5 +1,13 @@
 """Plan -> Execute -> Verify harness for Physical-Engineering's Last Exam.
 
+v3.11 adds: harness-side automatic findings capture from every tool result (unit quantities,
+table rows, threshold comparisons, compliance verdicts, cross-source discrepancies), merged
+into the findings ledger shown to the reviewer (top 25 by salience, deduped); coverage gaps
+split into hard COVERAGE GAP (computed values, comparisons, discrepancies) and soft
+COVERAGE HINT (other auto-captured values); the requirement checklist is marked internal and
+hygiene flags a deliverable that copies the internal R1..Rn register; the work phase stops at
+a model-call limit so review and fix always get calls.
+
 Flow for each task:
 
 v3.10 adds: findings ledger (record_finding tool, append-only /tmp/ple_findings_ledger.jsonl
@@ -2736,6 +2744,7 @@ class Agent:
         async with sem:
           res = await self.tools.run(name, args, read_only)
       await self.s.log(f"{label} step {self.steps}: {name} {json.dumps(args)[:300]} -> {res[:200]!r}")
+      self._capture_auto(name, args, res)
       return {"role": "tool", "tool_call_id": call["id"], "content": res or "(no output)"}
 
     i = 0
@@ -2755,9 +2764,21 @@ class Agent:
       else:
         res = err if err is not None else await self.tools.run(name, args, read_only)
         await self.s.log(f"{label} step {self.steps}: {name} {json.dumps(args)[:300]} -> {res[:200]!r}")
+        self._capture_auto(name, args, res)
         results.append({"role": "tool", "tool_call_id": call["id"], "content": res or "(no output)"})
         i += 1
     return results
+
+  def _capture_auto(self, name: str, args: dict[str, Any], res: Any) -> None:
+    """v3.11: deterministic findings capture from a tool result; never alters the tool message."""
+    store = getattr(self.tools, "auto_store", None)
+    if store is None or not isinstance(res, str) or name in ("record_finding", "deliverable_status"):
+      return
+    try:
+      cmd = name + " " + json.dumps(args or {}, ensure_ascii=False)
+      merge_auto_findings(store, extract_auto_findings(res[:AUTO_LEDGER_TEXT_CAP], cmd, getattr(self.tools, "prompt_terms", None)))
+    except Exception:
+      pass
 
   async def run(self, messages: list[dict[str, Any]], read_only: bool, until: float | None, label: str, final: bool = False, watch: "DeliveryWatch | None" = None, phase_steps: int | None = None) -> str:
     """Tool loop until the model replies without tool calls, or time/steps run out."""
@@ -2779,6 +2800,9 @@ class Agent:
         break
       if self.budget.total > TOKEN_CAP * TOKEN_SOFT and label != "wrap":
         await self.s.log(f"{label}: token soft limit reached ({self.budget.total})")
+        break
+      if label.startswith("work") and WORK_CALL_LIMIT > 0 and self.budget.calls >= WORK_CALL_LIMIT:
+        await self.s.log(f"{label}: stopping work at model-call limit ({self.budget.calls}/{WORK_CALL_LIMIT}) to reserve calls for review and fix")
         break
       need_char_compact = size_of(messages) > CONTEXT_CHARS
       need_tok_compact = (
@@ -2911,6 +2935,7 @@ def context_block(session: Session, rc: Recon) -> str:
         "## Requirements checklist extracted from the task prompt (also in " + REQUIREMENTS_PATH + ")\n"
         + format_requirements(reqs)
         + "\nEvery item must be explicitly addressed in the deliverable file (each question answered with an explicit conclusion, each element present, each threshold compared with a compliance verdict)."
+        + "\nINTERNAL USE ONLY: this checklist (and the findings ledger) is a harness aid. Never copy the checklist, its R1..Rn item ids, or a 'requirement register' of it into the deliverable; address each item in the deliverable's own natural structure and wording."
     )
   if rc.hints:
     parts.append("## File names in the instruction that look like deliverables (verify against the instruction)\n" + "\n".join(rc.hints))
@@ -3092,6 +3117,7 @@ COVERAGE_SCRIPT = r'''
 import os, sys, json, re, zipfile, subprocess
 ledger_path, req_path, report_path = sys.argv[1], sys.argv[2], sys.argv[3]
 paths = json.loads(sys.argv[4])
+auto_path = sys.argv[5] if len(sys.argv) > 5 else ""
 STOP = set("the a an and or of to in for on with by is are be as at from that this it its into your you all any each must shall should will can may not no if then than so do does use using used file files what which who whom whose where when why how whether tell me my our we us they them their there here about also please put save make sure every one source".split())
 
 def read(p):
@@ -3248,9 +3274,77 @@ else:
     lines.append(f"COVERAGE CHECK: {checked} item(s) checked ({len(ledger)} ledger entries, {len(reqs) if isinstance(reqs, list) else 0} checklist items) against {len(texts)} delivered file(s)")
     if not ledger:
         lines.append("FINDINGS LEDGER EMPTY: no findings were recorded with record_finding; the reviewer must reconstruct key findings from the sources.")
+    # v3.11: automatically captured findings
+    auto = []
+    try:
+        auto = json.loads(read(auto_path) or "[]") if auto_path else []
+    except ValueError:
+        auto = []
+    hints = []
+    doc_nums = set()
+    for m in re.findall(r"(?<![\w.])\d[\d,]*(?:\.\d+)?", blob):
+        try:
+            doc_nums.add(round(float(m.replace(",", "")), 6))
+        except ValueError:
+            pass
+    for i, e in enumerate(auto if isinstance(auto, list) else [], 1):
+        checked += 1
+        vals = [str(v) for v in (e.get("values") or [])]
+        ftxt = str(e.get("finding") or "")
+        keyed = []
+        for v in vals:
+            m = re.match(r"\s*(-?\d+(?:\.\d+)?)", v.replace(",", ""))
+            if not m:
+                continue
+            num = m.group(1)
+            # station labels such as 19+75.62 are not measured values
+            if re.search(r"\d\+" + re.escape(num) + r"(?!\d)", ftxt.replace(",", "")):
+                continue
+            keyed.append((v, num))
+        if e.get("kind") == "compliance":
+            # only the values tied to the verdict/threshold decide a hard gap
+            near = []
+            for v, num in keyed:
+                for mm in re.finditer(r"(?<![\d.])" + re.escape(num) + r"(?!\d)", ftxt.replace(",", "")):
+                    w = ftxt[max(0, mm.start() - 30): mm.end() + 30]
+                    if re.search(r"minimum|maximum|at least|at most|require|criteri|threshold|limit|allowable|[<>=]|\u2265|\u2264", w, re.I) or re.search(r"\b(meets?|meeting|satisf\w*|compl\w*|non-?compliant|exceeds|fails?|failing|violat\w*|inadequate|deficient|insufficient|adequate)\b", w, re.I):
+                        near.append((v, num))
+                        break
+            if near:
+                keyed = near
+        miss = []
+        present = 0
+        for v, num in keyed:
+            try:
+                fv = round(float(num), 6)
+            except ValueError:
+                continue
+            if fv in doc_nums:
+                present += 1
+            else:
+                miss.append(v)
+        if e.get("kind") == "discrepancy" and present:
+            miss = []  # a discrepancy is covered once the deliverable states one of the conflicting values and the conflict
+            if not re.search(r"discrepan|conflict|inconsist|differ|mismatch|versus|\bvs\.?\b", blob, re.I):
+                miss = [v for v, _ in keyed]
+        if not miss:
+            continue
+        hard = e.get("kind") in ("discrepancy", "compliance", "computed")
+        if e.get("kind") == "compliance" and re.search(r"\['|=[A-Z]+\d", ftxt):
+            hard = False  # serialized spreadsheet rows: verdict belongs to a table cell, treat as hint
+        f = " ".join(str(e.get("finding")).split())
+        if hard:
+            gaps.append(f"COVERAGE GAP: auto A{i} [{e.get('kind')}] \"{f[:200]}\" - value(s) " + ", ".join(miss) + " not found in the deliverable")
+        else:
+            hints.append(f"COVERAGE HINT: auto A{i} [{e.get('kind')}] \"{f[:200]}\" - value(s) " + ", ".join(miss) + " not found in the deliverable (low salience; reviewer hint only)")
+    # v3.11: internal checklist copied into the deliverable
+    leak = re.search(r"requirement register\s*\(\s*R\d|(?:^|\n)\s*(?:#+\s*)?(?:internal\s+)?requirements? checklist\b|\bR\d{1,2}\s*(?:\||\[)\s*(?:question|element|threshold|date|unit|citation)", blob, re.I)
+    if leak:
+        lines.append("INTERNAL CHECKLIST LEAK: the deliverable contains the internal requirements checklist/register (" + " ".join(leak.group(0).split())[:80] + "); remove it and state the content in the deliverable's own structure")
     lines.extend(gaps[:20])
+    lines.extend(hints[:8])
     if not gaps:
-        lines.append("COVERAGE OK: every ledger and checklist item checked is addressed in the deliverable")
+        lines.append("COVERAGE OK: every ledger and checklist item checked is addressed in the deliverable" + (" (soft hints above are optional)" if hints else ""))
 report = "\n".join(lines)
 try:
     with open(report_path, "w") as fh:
@@ -3264,10 +3358,12 @@ print(report)
 async def run_coverage_gate(session: Session, delivered: list[str]) -> str:
   """Pre-finalization coverage gate: ledger + requirement checklist vs delivered files."""
   try:
+    if getattr(session, "ple_tools", None) is not None:
+      await write_auto_ledger(session, session.ple_tools)
     cmd = (
         "python3 -c " + shlex.quote(COVERAGE_SCRIPT) + " " + shlex.quote(FINDINGS_LEDGER_PATH) + " "
         + shlex.quote(REQUIREMENTS_PATH) + " " + shlex.quote(COVERAGE_REPORT_PATH) + " "
-        + shlex.quote(json.dumps(list(delivered)[:40]))
+        + shlex.quote(json.dumps(list(delivered)[:40])) + " " + shlex.quote(AUTO_LEDGER_PATH)
     )
     res = await session.exec(cmd + " 2>&1", timeout_sec=120)
     return clip(str(res.get("output") or "").strip(), 5000)
@@ -3287,7 +3383,364 @@ async def read_ledger_text(session: Session) -> str:
     return "(findings ledger unavailable)"
 
 
-DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:", "COVERAGE GAP:", "CORRUPT ", "py_compile: FAIL")
+
+# ---------------------------------------------------------------------------
+# v3.11: automatic findings capture, soft/hard coverage gaps, internal checklist guard
+# ---------------------------------------------------------------------------
+AUTO_LEDGER_CAP = _env_int("PLE_AUTO_LEDGER_CAP", 25)
+AUTO_LEDGER_TEXT_CAP = _env_int("PLE_AUTO_LEDGER_TEXT_CAP", 60_000)
+AUTO_HIGH_SALIENCE = _env_float("PLE_AUTO_HIGH_SALIENCE", 5.0)
+AUTO_LEDGER_PATH = "/tmp/ple_auto_findings.json"
+# Model-call reserve: work (including the no-delivery retry) stops once this many model calls
+# have been made in the run, leaving calls for at least one review and one fix.
+WORK_CALL_LIMIT = _env_int("PLE_WORK_CALL_LIMIT", 34)
+REVIEW_FIX_CALL_RESERVE = _env_int("PLE_REVIEW_FIX_CALL_RESERVE", 6)
+
+_AUTO_UNIT = (
+  r"(?:acre-feet|acre-feet|ac-ft|ac\.ft|cfs|gpm|mgd|cfm|fps|mph|psi|psf|ksi|ksf|kpa|mpa|gpa|pcf|kcf|"
+  r"feet|foot|ft|inches|inch|in|mm|cm|km|lf|sf|sy|cy|lbs|lb|kips|kip|tons|ton|kn|kv|kva|kw|mw|hz|"
+  r"percent|%|acres|acre|gallons|gal|degrees|deg|hours|hrs|hr|days|minutes|min)"
+)
+_AUTO_NUM = r"[-+]?\d[\d,]*(?:\.\d+)?"
+_AUTO_QTY_RE = re.compile(
+  r"(?<![\w.])(" + _AUTO_NUM + r")\s*(" + _AUTO_UNIT + r")(?![a-z])(?!\s*[a-z]{3,}\s*\()",
+  re.I,
+)
+_AUTO_HEADER_UNIT_RE = re.compile(r"[\(\[]\s*(" + _AUTO_UNIT + r")\s*[\)\]]|\b(" + _AUTO_UNIT + r")\s*$", re.I)
+_AUTO_BARE_NUM_RE = re.compile(r"^\s*(" + _AUTO_NUM + r")\s*$")
+_AUTO_CMP_RE = re.compile(
+  r"\b(minimum|maximum|min\.|max\.|at least|at most|no more than|no less than|not exceed|shall not exceed|"
+  r"requirement|required|criterion|criteria|threshold|limit|allowable|desired|tolerance)\b|[<>=]=?\s*\d|≥|≤",
+  re.I,
+)
+_AUTO_CMP_NUM_RE = re.compile(
+  r"(?:minimum|maximum|min\.|max\.|at least|at most|no more than|no less than|not exceed|requirement|required|criterion|criteria|threshold|limit|allowable|desired|tolerance|[<>=≥≤])[^.;]{0,40}?\d"
+  r"|\d[^.;]{0,30}?(?:minimum|maximum|at least|at most|required|allowable|limit|threshold)",
+  re.I,
+)
+_AUTO_COMPLY_RE = re.compile(
+  r"\b(meets?|meeting|satisf(?:y|ies|ying)|complies|comply|compliant|non-?compliant|exceeds|"
+  r"fails?|failing|violat\w*|inadequate|deficient|insufficient|adequate)\b",
+  re.I,
+)
+_AUTO_REL_RE = re.compile(
+  r"(?<![\w.])(" + _AUTO_NUM + r")\s*(" + _AUTO_UNIT + r")\s+(above|below|over|under)\s+(?:the\s+)?([^.;,()\n]{3,60})",
+  re.I,
+)
+_AUTO_FILE_RE = re.compile(r"([\w\-. ()]+\.(?:pdf|xlsx|xls|docx|csv|txt|eml))", re.I)
+_AUTO_STOP = frozenset("the a an and or of to in for on with by is are be as at from that this".split())
+
+
+def _auto_norm_unit(u: str) -> str:
+  u = (u or "").lower().strip()
+  return {"feet": "ft", "foot": "ft", "inches": "in", "inch": "in", "percent": "%", "'": "ft"}.get(u, u)
+
+
+def _auto_norm_num(n: str) -> str:
+  n = (n or "").replace(",", "").lstrip("+")
+  try:
+    v = float(n)
+  except ValueError:
+    return n
+  if abs(v) >= 100 and v == int(v):
+    return str(int(v))
+  return ("%.4f" % v).rstrip("0").rstrip(".")
+
+
+def _auto_clean(line: str) -> str:
+  line = line.replace("\u2032", " ft").replace("\u2033", " in")
+  line = re.sub(r"(\d)\s*'(?!\w)", r"\1 ft", line)
+  line = re.sub(r"(\d)\s*\"(?![\w,:}\]])", r"\1 in", line)
+  line = re.sub(r"^.*?\.[\w]+:\d+(?:[-:])\s*", "", line.strip())  # grep "file:lineno:" prefix
+  return " ".join(line.split())
+
+
+def _auto_source(command: str, line: str) -> str:
+  m = re.match(r"^\.?/?([\w\-. /()]+\.(?:pdf|xlsx|xls|docx|csv|txt|eml))", line.strip(), re.I)
+  if m:
+    return m.group(1).strip()[:120]
+  files = _AUTO_FILE_RE.findall(command or "")
+  if files:
+    return ", ".join(dict.fromkeys(f.strip() for f in files))[:160]
+  return "tool output"
+
+
+_AUTO_PFX_RE = re.compile(r"^\s*\.?/?[\w\-. /()]+\.(?:pdf|xlsx|xls|docx|csv|txt|eml)[:\- ]\d+(?:[-:]\d+)?[:\- ]\s*", re.I)
+
+
+def _auto_join_wrapped(raw: list[str]) -> list[str]:
+  """Join a line that was wrapped by a text extractor right after a number (e.g. '... 1.' / '29 ft')."""
+  out: list[str] = []
+  pfx = re.compile(r"^(\s*\.?/?[\w\-. /()]+\.(?:pdf|xlsx|xls|docx|csv|txt|eml)[:\- ]\d+(?:[-:]\d+)?[:\- ]\s*)", re.I)
+  for ln in raw:
+    prev = out[-1].rstrip() if out else ""
+    cur = ln.lstrip()
+    mp, mc = pfx.match(out[-1]) if out else None, pfx.match(ln)
+    if mp and mc and mp.group(1).strip() == mc.group(1).strip():
+      cur = ln[mc.end():].lstrip()  # same grep "file:page" prefix on the continuation line
+    if prev and cur and re.search(r"(?<![\d,.])\d{1,3}\.$", prev) and re.match(r"\d", cur) and not re.search(r"(?:^|\s)\d+\.$", prev):
+      out[-1] = prev + cur
+      continue
+    if prev and cur and re.search(r"(?<![\d,.])\d{1,3}\.$", prev) and re.match(r"\d+\s*(?:" + _AUTO_UNIT + r")\b", cur, re.I):
+      out[-1] = prev + cur
+      continue
+    out.append(ln)
+  return out
+
+
+def extract_auto_findings(text: str, command: str = "", prompt_terms: set[str] | None = None) -> list[dict[str, Any]]:
+  """Deterministically extract candidate key findings from one tool result (general-purpose)."""
+  prompt_terms = prompt_terms or set()
+  raw_lines = _auto_join_wrapped((text or "").splitlines())
+  lines = [_auto_clean(ln) for ln in raw_lines]
+  computed = bool(re.search(r"\bpython[0-9.]*\b|\bnode\b|\bbc\b|awk\b", command or "")) and bool(re.search(r"print\s*\(|\bcalc|comput|verif", command or "", re.I)) and not re.search(r"=[A-Z]+\(|openpyxl|load_workbook", text or "") and not re.search(
+      r"openpyxl|load_workbook|pdftotext|PdfReader|fitz|docx\.Document|\.read\(\)|\.read_text|cat\b", command or ""
+  )
+  out: list[dict[str, Any]] = []
+
+  def ctx(i: int, span: int = 1) -> str:
+    lo = max(0, i - span)
+    hi = min(len(lines), i + span + 1)
+    parts = [lines[j] for j in range(lo, hi) if lines[j]]
+    return " / ".join(parts)[:260]
+
+  def relevance(s: str) -> float:
+    words = {w for w in re.findall(r"[a-z]{4,}", s.lower()) if w not in _AUTO_STOP}
+    return float(len(words & prompt_terms))
+
+  # vertical tables: a block of short header lines (at least two carrying units) followed by
+  # rows of bare numbers; rows are delimited by the non-numeric label line that follows them.
+  i = 0
+  n = len(lines)
+  while i < n:
+    headers: list[tuple[str, str, bool]] = []
+    j = i
+    while j < n and lines[j] and len(lines[j]) <= 60 and not _AUTO_BARE_NUM_RE.match(lines[j]) and not _AUTO_QTY_RE.search(lines[j]):
+      hm = _AUTO_HEADER_UNIT_RE.search(lines[j])
+      headers.append((lines[j], _auto_norm_unit(hm.group(1) or hm.group(2)) if hm else "", bool(hm)))
+      j += 1
+    while headers and not headers[-1][2]:
+      headers.pop()  # trailing label column (e.g. "Condition") carries no unit
+    unit_headers = sum(1 for h in headers if h[2])
+    if unit_headers >= 2 and j < n and _AUTO_BARE_NUM_RE.match(lines[j]):
+      rows: list[tuple[list[str | None], str]] = []
+      k = j
+      cur: list[str | None] = []
+      while k < n and k - j <= 400:
+        ln = lines[k]
+        if _AUTO_BARE_NUM_RE.match(ln):
+          cur.append(_auto_norm_num(_AUTO_BARE_NUM_RE.match(ln).group(1)))
+        elif ln in ("\u2014", "-", "--", "n/a", "N/A"):
+          cur.append(None)
+        elif not ln:
+          pass
+        else:
+          if cur:
+            rows.append((cur, ln[:80]))
+            cur = []
+          else:
+            break
+          if k + 1 < n and not (_AUTO_BARE_NUM_RE.match(lines[k + 1]) or not lines[k + 1]):
+            break
+        k += 1
+      if cur:
+        rows.append((cur, ""))
+      widths = [len(r[0]) for r in rows if r[0]]
+      if rows and widths:
+        width = max(set(widths), key=widths.count)
+        if width <= len(headers):
+          cols = headers[-width:]
+        else:
+          cols = [("column %d" % (c + 1), "", False) for c in range(width - len(headers))] + headers
+        for vals_row, label in rows:
+          if len(vals_row) != len(cols):
+            continue
+          cells = [(cols[c][0], v, cols[c][1]) for c, v in enumerate(vals_row) if v is not None and cols[c][2]]
+          if not cells:
+            continue
+          body = "; ".join(f"{h}: {v} {u}" for h, v, u in cells)
+          finding = "table row" + (f" ({label})" if label else "") + ": " + body
+          names = " ".join(h for h, _, _ in cells)
+          sal = 2.0 + relevance(names + " " + label) * 1.5 + (1.5 if label else 0.0)
+          out.append({"kind": "number", "finding": finding, "source": _auto_source(command, raw_lines[min(k - 1, n - 1)]),
+                      "salience": sal, "auto": True, "table": True,
+                      "key": "tbl|" + "|".join(f"{v}|{u}" for _, v, u in cells) + "|" + label.lower()[:40],
+                      "values": [f"{v} {u}" for _, v, u in cells]})
+      i = max(k, j + 1)
+      continue
+    i = j + 1 if j > i else i + 1
+
+  for idx, line in enumerate(lines):
+    if not line or len(line) > 600:
+      continue
+    window = ctx(idx, 1)
+    src = _auto_source(command, raw_lines[idx])
+    frag = 0
+    body = _AUTO_PFX_RE.sub("", line)
+    prev_body = _AUTO_PFX_RE.sub("", lines[idx - 1]) if idx > 0 else ""
+    if prev_body and re.search(r"\d\.$", prev_body) and re.match(r"\d", body):
+      frag = len(line) - len(body) + len(re.match(r"[\d.,]+", body).group(0))  # tail of a decimal split across lines
+    qtys = [(_auto_norm_num(m.group(1)), _auto_norm_unit(m.group(2))) for m in _AUTO_QTY_RE.finditer(line) if m.start(1) >= frag]
+    # discrepancies: "<v> <unit> above/below <reference>"
+    for m in _AUTO_REL_RE.finditer(line):
+      val, unit, rel, ref = _auto_norm_num(m.group(1)), _auto_norm_unit(m.group(2)), m.group(3).lower(), " ".join(m.group(4).split())
+      ref_key = " ".join(w for w in re.findall(r"[a-z0-9\-]+", ref.lower()) if w not in _AUTO_STOP)[:60]
+      out.append({"kind": "offset", "finding": f"{val} {unit} {rel} {ref}: {line[:200]}", "source": src,
+                  "salience": 3.0 + relevance(line), "auto": True, "key": f"off|{val}|{unit}|{rel}|{ref_key}",
+                  "values": [f"{val} {unit}"], "rel": f"{unit}|{rel}|{ref_key}", "val": val})
+    if not qtys:
+      continue
+    cmp_hit = _AUTO_CMP_RE.search(window)
+    comp_hit = _AUTO_COMPLY_RE.search(window)
+    vals = [f"{v} {u}" for v, u in qtys[:4]]
+    if cmp_hit and comp_hit:
+      out.append({"kind": "compliance", "finding": f"comparison against threshold: {window[:240]}", "source": src,
+                  "salience": 6.0 + relevance(window), "auto": True, "key": "cmp|" + "|".join(vals), "values": vals})
+    elif cmp_hit and _AUTO_CMP_NUM_RE.search(window):
+      out.append({"kind": "threshold", "finding": f"stated threshold/criterion: {window[:240]}", "source": src,
+                  "salience": 4.5 + relevance(window), "auto": True, "key": "thr|" + "|".join(vals), "values": vals})
+    elif computed:
+      label = line[:200]
+      out.append({"kind": "computed", "finding": f"computed: {label}", "source": "computation: " + " ".join((command or "").split())[:120],
+                  "salience": 5.0 + relevance(line), "auto": True, "key": "calc|" + "|".join(vals), "values": vals})
+    else:
+      for v, u in qtys[:3]:
+        out.append({"kind": "number", "finding": f"{v} {u}: {line[:180]}", "source": src,
+                    "salience": 1.0 + relevance(line), "auto": True, "key": f"num|{v}|{u}", "values": [f"{v} {u}"]})
+  return out
+
+
+def merge_auto_findings(store: dict[str, dict[str, Any]], found: list[dict[str, Any]]) -> None:
+  for f in found:
+    k = f["key"]
+    if k in store:
+      store[k]["count"] = store[k].get("count", 1) + 1
+      store[k]["salience"] = max(store[k]["salience"], f["salience"])
+      if len(f["finding"]) > len(store[k]["finding"]) and f["kind"] != "number":
+        store[k]["finding"] = f["finding"]
+    else:
+      f = dict(f)
+      f["count"] = 1
+      store[k] = f
+  # discrepancies: same relation phrase with different values
+  groups: dict[str, list[dict[str, Any]]] = {}
+  for e in store.values():
+    if e.get("kind") == "offset":
+      groups.setdefault(e["rel"], []).append(e)
+  for rel, items in groups.items():
+    vals = sorted({it["val"] for it in items}, key=lambda s: float(s) if re.fullmatch(r"-?\d+(?:\.\d+)?", s) else 0.0)
+    if len(vals) < 2:
+      continue
+    unit, _, ref = rel.split("|", 2)
+    key = "disc|" + rel
+    srcs = "; ".join(dict.fromkeys(it["source"] for it in items))[:200]
+    finding = (
+        f"discrepancy: values " + " vs ".join(f"{v} {unit}" for v in vals)
+        + f" stated for '{ref}' ({items[0]['finding'].split(': ', 1)[-1][:120]})"
+    )
+    sal = 7.0 + max(it["salience"] for it in items) / 2
+    store[key] = {"kind": "discrepancy", "finding": finding, "source": srcs, "salience": sal, "auto": True,
+                  "key": key, "values": [f"{v} {unit}" for v in vals], "count": len(items)}
+
+
+def _auto_sig(e: dict[str, Any]) -> set[str]:
+  return {w for w in re.findall(r"[a-z0-9.]+", str(e.get("finding", "")).lower()) if len(w) > 1}
+
+
+def _auto_near_dup(e: dict[str, Any], chosen: list[dict[str, Any]]) -> bool:
+  if e.get("table"):
+    return False  # rows of one table share column names but carry different values
+  sig = _auto_sig(e)
+  if not sig:
+    return False
+  for c in chosen:
+    other = _auto_sig(c)
+    if c.get("table"):
+      continue
+    if other and len(sig & other) / max(1, min(len(sig), len(other))) >= 0.75:
+      return True
+  return False
+
+
+def select_auto_findings(store: dict[str, dict[str, Any]], cap: int = AUTO_LEDGER_CAP) -> list[dict[str, Any]]:
+  """Pick up to cap findings, reserving room for each kind so one noisy kind cannot crowd out the rest."""
+  items = [e for e in store.values() if e.get("kind") != "offset"]
+  items.sort(key=lambda e: (-float(e.get("salience", 0)), e.get("key", "")))
+  quotas = [("discrepancy", 4), ("compliance", 6), ("computed", 4), ("table", 7), ("threshold", 3)]
+  chosen: list[dict[str, Any]] = []
+  taken: set[str] = set()
+
+  def group(e: dict[str, Any]) -> str:
+    if e.get("table"):
+      return "table"
+    return str(e.get("kind"))
+
+  for name, quota in quotas:
+    n = 0
+    for e in items:
+      if n >= quota or len(chosen) >= cap:
+        break
+      if group(e) != name or e["key"] in taken or _auto_near_dup(e, chosen):
+        continue
+      chosen.append(e)
+      taken.add(e["key"])
+      n += 1
+  for e in items:
+    if len(chosen) >= cap:
+      break
+    if e["key"] in taken or _auto_near_dup(e, chosen):
+      continue
+    chosen.append(e)
+    taken.add(e["key"])
+  chosen.sort(key=lambda e: (-float(e.get("salience", 0)), e.get("key", "")))
+  return chosen
+
+
+def format_auto_ledger(entries: list[dict[str, Any]], limit: int = 5000) -> str:
+  if not entries:
+    return "(no automatically captured findings)"
+  lines = []
+  for i, e in enumerate(entries, 1):
+    tier = "high" if float(e.get("salience", 0)) >= AUTO_HIGH_SALIENCE or e.get("kind") in ("discrepancy", "compliance", "computed") else "low"
+    lines.append(f"- A{i} [{e.get('kind')}, {tier}] {' '.join(str(e.get('finding')).split())[:300]} (source: {e.get('source')})")
+  return clip("\n".join(lines), limit)
+
+
+_INTERNAL_REGISTER_RE = re.compile(r"requirements? checklist|requirement register \(R\d|\bR\d{1,2}\s*\|\s*(?:question|element|threshold)", re.I)
+
+
+def auto_prompt_terms(instruction: str) -> set[str]:
+  return {w for w in re.findall(r"[a-z]{4,}", (instruction or "").lower()) if w not in _AUTO_STOP}
+
+
+def auto_is_hard(e: dict[str, Any]) -> bool:
+  """High-salience auto findings: computed by the model, or part of a comparison or discrepancy."""
+  return e.get("kind") in ("discrepancy", "compliance", "computed")
+
+
+async def write_auto_ledger(session: Session, tools: Any) -> list[dict[str, Any]]:
+  store = getattr(tools, "auto_store", None) or {}
+  sel = select_auto_findings(store)
+  try:
+    await session.write_bytes(AUTO_LEDGER_PATH, json.dumps(sel, ensure_ascii=False).encode("utf-8"), False)
+  except Cancelled:
+    raise
+  except Exception:
+    pass
+  return sel
+
+
+def format_auto_ledger_for_review(entries: list[dict[str, Any]]) -> str:
+  if not entries:
+    return "(no automatically captured findings)"
+  lines = []
+  for i, e in enumerate(entries, 1):
+    tier = "high" if auto_is_hard(e) else "low"
+    lines.append(f"- A{i} [{e.get('kind')}, {tier}] {' '.join(str(e.get('finding')).split())[:260]} (source: {e.get('source')})")
+  return clip("\n".join(lines), 6000)
+
+
+DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:", "COVERAGE GAP:", "INTERNAL CHECKLIST LEAK:", "CORRUPT ", "py_compile: FAIL")
 
 
 async def solve(session: Session) -> str:
@@ -3308,8 +3761,11 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     return "(no model configured)"
   rc = await recon(session)
   tools = Tools(session, rc)
+  tools.auto_store = {}
+  session.ple_tools = tools
   agent = Agent(session, model, tools, budget)
   task = session.instruction
+  tools.prompt_terms = auto_prompt_terms(task)
   try:
     rc.requirements = extract_requirements(task)
     await session.write_bytes(REQUIREMENTS_PATH, json.dumps(rc.requirements, indent=1).encode("utf-8"), False)
@@ -3347,7 +3803,8 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
   summary = await agent.run(work, False, work_until, "work", final=True, watch=watch, phase_steps=WORK_MAX_STEPS)
   delivered = await watch.refresh()
   # The worker stopped on its own without delivering: push it once more while execution time remains.
-  if not delivered and agent.last_error is None and agent.before(work_until, 120) and budget.total <= TOKEN_CAP * TOKEN_SOFT:
+  if (not delivered and agent.last_error is None and agent.before(work_until, 120) and budget.total <= TOKEN_CAP * TOKEN_SOFT
+      and (WORK_CALL_LIMIT <= 0 or budget.calls < WORK_CALL_LIMIT)):
     await session.log("work ended with no real deliverable; injecting early-delivery directive")
     work.append({"role": "user", "content": EARLY_DIRECTIVE.format(pct=int(watch.progress(agent.steps) * 100)) + " Do not finish until they exist."})
     summary = await agent.run(work, False, work_until, "work-deliver", final=True, watch=watch, phase_steps=FIX_MAX_STEPS) or summary
@@ -3382,6 +3839,8 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
             "\n\n# Review procedure: the engineer's summary above is an untrusted claim. First inspect the original task, the raw deliverables on disk, the deterministic status, and /tmp/ple_verify_all.py (if present: audit whether it covers every hard constraint in the task)."
             + "\n\n# Requirements checklist (from the task prompt)\n" + format_requirements(getattr(rc, "requirements", None) or [])
             + "\n\n# Findings ledger recorded by the engineer (" + FINDINGS_LEDGER_PATH + ")\n" + await read_ledger_text(session)
+            + "\n\n# Findings captured automatically by the harness from tool outputs (high = computed/comparison/discrepancy)\n" + format_auto_ledger_for_review(await write_auto_ledger(session, tools))
+            + "\n\nThe requirements checklist and ledgers are internal aids: if the deliverable reproduces the checklist or its R1..Rn register headings, that is a defect to fix."
             + (
                 "\n\n# Task application tools are available: read the applications back with the MCP tools and confirm "
                 "every required side effect happened, and that each named deliverable file exists at its exact path and opens."
@@ -3414,8 +3873,8 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       note += "Some required deliverables appear to be missing or are still unchanged shipped stubs/placeholders. Write every required deliverable to its exact path now.\n\n"
     if det_error:
       note += "Deterministic deliverable checks flagged one or more errors, unit-scale warnings, or geometry overlap warnings in the status below. You MUST fix every deterministic error and warning before finishing.\n\n"
-    ledger_txt = await read_ledger_text(session)
-    work.append({"role": "user", "content": note + f"Deterministic deliverable status:\n{status}\n\n# Findings ledger\n{ledger_txt}\n\nIf the status lists COVERAGE GAP items, add each missing finding, conclusion, discrepancy, compliance verdict or document element explicitly to the deliverable file. Also make sure every findings-ledger entry and requirements-checklist item is stated explicitly in the deliverable.\n\nFix every gap cohesively in as few iterations as possible (prefer edit_file for targeted edits to existing files, batch related edits, and run one comprehensive build-and-verify script per pass), re-run your checks, and make sure each deliverable is written to its required path. Then reply with your updated summary."})
+    ledger_txt = await read_ledger_text(session) + "\n\n# Findings captured automatically by the harness\n" + format_auto_ledger_for_review(await write_auto_ledger(session, tools))
+    work.append({"role": "user", "content": note + f"Deterministic deliverable status:\n{status}\n\n# Findings ledger\n{ledger_txt}\n\nIf the status lists COVERAGE GAP items, add each missing finding, conclusion, discrepancy, compliance verdict or document element explicitly to the deliverable file. Also make sure every findings-ledger entry and requirements-checklist item is stated explicitly in the deliverable, in the deliverable's own structure: never copy the internal checklist, its R1..Rn ids, or the ledger itself into the deliverable.\n\nFix every gap cohesively in as few iterations as possible (prefer edit_file for targeted edits to existing files, batch related edits, and run one comprehensive build-and-verify script per pass), re-run your checks, and make sure each deliverable is written to its required path. Then reply with your updated summary."})
     summary = await agent.run(work, False, fix_until, f"fix{rounds}", final=True, watch=watch, phase_steps=FIX_MAX_STEPS) or summary
     if agent.last_error:
       break
