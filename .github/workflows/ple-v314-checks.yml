@@ -21,6 +21,7 @@ jobs:
       - name: Exercise the offline checks
         run: |
           python docs/tests/test_v314.py
+          python docs/tests/test_v314_protocol.py
           python docs/tests/test_v313_diagnostics.py
       - name: Fetch official kit
         run: |

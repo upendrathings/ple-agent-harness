@@ -234,7 +234,9 @@ async def _handle(ws: Any, handler: Callable[[Session], Awaitable[str]]) -> None
   try:
     done, _ = await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
     if work in done:
-      if work.cancelled():
+      # A cancel during a pending request can finish the worker in the same
+      # loop turn as stop. The protocol still requires a terminal done frame.
+      if work.cancelled() or isinstance(work.exception(), Cancelled):
         await session.finish("done", session.final_message or "(stopped)")
         return
       exc = work.exception()
