@@ -2,6 +2,15 @@
 
 Flow for each task:
 
+v3.12 adds: STATUS_SCRIPT inspects root-level
+deliverables (dead pass loop), PATH_RE case-insensitive and multi-dot names,
+UNIT SCALE WARNING demoted to advisory (false-positives on metric site models in
+survey/UTM coordinates), IFC overlap ignores pairs separated vertically,
+"CORRUPT "/"py_compile: FAIL" anchored to STATUS_SCRIPT lines, one post-fix
+deterministic repair allowed after the last fix round, MCP projection keeps bind
+order, prompt-token compaction hysteresis (+100K tokens), and an advisory
+reviewer instruction on explicit questions, thresholds and document elements.
+
 v3.9 adds: dynamic native MCP tool-set projection for >40-tool servers (top-N
 task-relevant tools by TF-IDF overlap with the task prompt are bound natively
 with sanitized schemas; mcp_bind_tools binds more mid-run, capped at 40 native
@@ -121,10 +130,18 @@ PARALLEL_TOOL_MAX_INFLIGHT = _env_int("PLE_PARALLEL_TOOL_MAX_INFLIGHT", 8)
 MAX_FIX_ROUNDS = _env_int("PLE_MAX_FIX_ROUNDS", 2)
 PLAN_SHARE = _env_float("PLE_PLAN_SHARE", 0.08)
 RESERVE_SHARE = _env_float("PLE_RESERVE_SHARE", 0.22)
+# Dev-only ablation switch (never set in submission.yaml). PLE_ABLATION=bare disables the plan phase,
+# the deterministic status/hygiene gates and the review/fix rounds, leaving recon plus a single work loop
+# with the same tools and token cap. Unset or any other value: unchanged default path.
+ABLATION_BARE = (os.environ.get("PLE_ABLATION") or "").strip().lower() == "bare"
 WRAP_UP_SEC = _env_float("PLE_WRAP_UP_SEC", 150)
 REQUEST_TIMEOUT = _env_float("PLE_REQUEST_TIMEOUT", 1700)
 STREAM_IDLE_TIMEOUT = _env_float("PLE_STREAM_IDLE_TIMEOUT", 900)
 PROMPT_TOKEN_COMPACT_THRESHOLD = _env_int("PLE_PROMPT_TOKEN_COMPACT_THRESHOLD", 820_000)
+# v3.12 r2: hysteresis ceiling never exceeds 950K prompt tokens (model window 1,048,576)
+TOK_COMPACT_CEILING = _env_int("PLE_TOK_COMPACT_CEILING", 950_000)
+# v3.12 r2: after a char-triggered compaction, compact again only once the context grew by this many chars
+CHAR_COMPACT_HYSTERESIS = _env_int("PLE_CHAR_COMPACT_HYSTERESIS", 250_000)
 MCP_PROJECT_TOP_N = _env_int("PLE_MCP_PROJECT_TOP_N", 30)
 MCP_NATIVE_CAP = _env_int("PLE_MCP_NATIVE_CAP", 40)
 CONTRACT_VERIFY_PATH = "/tmp/ple_verify_all.py"
@@ -189,10 +206,11 @@ Check against the task instruction and the governing documents:
 - Verbatim catalogue/spec grounding: check in code that every component, material, product, or code ID (and combination) used in the deliverables appears verbatim in the task's provided reference tables, catalogues or specifications; flag any invented or altered ID.
 - Exhaustive requirement register: when the deliverables include a requirement/constraint register, confirm it enumerates every hard requirement from the specification with exact values, not a partial sample.
 - Every hard safety/feasibility/code constraint is satisfied; flag violations precisely.
+- Explicit coverage: check that every explicit question, every threshold or criterion comparison, and every required document element in # Task (for example a signature/sign-off block when a memo or letter is requested) is explicitly addressed in the deliverable itself, with the computed values and the conclusion stated; a value that appears only in tool output or the engineer's summary does not count.
 
 Verify independently and by execution. Do not trust the worker's own checker or summary:
 0. Contract verification: if the deterministic status contains CONTRACT VERIFICATION ERROR (from /tmp/ple_verify_all.py), NEVER reply PASS; report the failing assertions as fix items.
-1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, ZERO-BYTE FILE ERROR, CORRUPT FILE ERROR, HEADER-ONLY SHEET ERROR, FORMULA ERROR, IFC EXPRESS ERROR, IFC REPRESENTATION ERROR, IFC EMPTY GEOMETRY ERROR, SYNTAX ERROR, UNIT SCALE WARNING, or IFC OVERLAP WARNING is present.
+1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, ZERO-BYTE FILE ERROR, CORRUPT FILE ERROR, HEADER-ONLY SHEET ERROR, FORMULA ERROR, IFC EXPRESS ERROR, IFC REPRESENTATION ERROR, IFC EMPTY GEOMETRY ERROR, SYNTAX ERROR, or IFC OVERLAP WARNING is present. A UNIT SCALE WARNING is a heuristic hint, not proof: check the actual coordinates and element sizes on the file (site models in metres placed in survey/UTM/state-plane coordinates legitimately have very large coordinates) and flag it only if the geometry is really mis-scaled.
 2. Task-provided validators / oracles: if the workspace ships a validator, verifier, or oracle client script, run it independently against the deliverable during review and confirm every check passes.
 3. Anti-self-deception: NEVER trust a self-written checker's "0 errors", "0 clashes", or "PASS" printout without reading the checker script's code to confirm no checks are hardcoded, stubbed, skipped, or returning constant zeros. Always verify physical coordinate ranges, bounding boxes, and unit consistency directly on the generated deliverable file itself.
 4. Script deliverables: run each script exactly as the task's CLI contract specifies (same arguments, working directory and inputs), then open and inspect the artifact it generates.
@@ -820,7 +838,7 @@ def clip(text: str, limit: int) -> str:
   return text[:head] + f"\n... [{len(text) - limit} characters omitted] ...\n" + text[-tail:]
 
 
-PATH_RE = re.compile(r"(/?(?:[\w.\-]+/)*[\w\-]+\.(?:zip|docx|xlsx|pptx|pdf|md|txt|csv|json|py|ifc|dxf|eml))\b")
+PATH_RE = re.compile(r"((?:\./)?/?(?:[\w.\-]+/)*(?!\.)[\w.\-]*[\w\-]\.(?:zip|docx|xlsx|pptx|pdf|md|txt|csv|json|py|ifc|dxf|eml))\b", re.I)
 DELIVER_WORDS = re.compile(r"deliver|output|write|save|submit|return|produce|named|file[d]? |create|issue", re.I)
 
 
@@ -839,13 +857,93 @@ def deliverable_hints(instruction: str) -> list[str]:
 
 HYGIENE_SCRIPT = r'''
 import os, sys, json, re, zipfile, csv, io
+# v3.12 r2: the parent process checks each target in its own child process with a per-file time limit, so a
+# slow check on one huge file (e.g. ifcopenshell express validation) cannot swallow the findings of the
+# other files when the outer exec timeout kills the script. No check is skipped.
+if os.environ.get("PLE_HYGIENE_CHILD") != "1" and len(json.loads(sys.argv[1])) >= 1:
+    import subprocess, time
+    _paths = json.loads(sys.argv[1])
+    def _sz(_q):
+        try:
+            return os.path.getsize(_q)
+        except OSError:
+            return 0
+    _paths = sorted(_paths, key=_sz)  # cheap files first, so a huge slow file cannot use up their time
+    _src = None
+    try:
+        _cmd = open("/proc/%d/cmdline" % os.getpid(), "rb").read().split(b"\0")
+        if b"-c" in _cmd:
+            _src = _cmd[_cmd.index(b"-c") + 1].decode("utf-8")
+    except Exception:
+        _src = None
+    if _src:
+        _budget = float(os.environ.get("PLE_HYGIENE_BUDGET_SEC", "165"))
+        _per = float(os.environ.get("PLE_HYGIENE_FILE_SEC", "165"))
+        _t0 = time.monotonic()
+        _checked, _hyg, _tail = [], [], []
+        _env = dict(os.environ, PLE_HYGIENE_CHILD="1")
+        for _p in _paths:
+            _left = _budget - (time.monotonic() - _t0)
+            if _left <= 2:
+                _hyg.append("HYGIENE: %s: hygiene check not run (time budget exhausted); inspect manually" % _p)
+                continue
+            try:
+                _r = subprocess.run(
+                    [sys.executable, "-c", _src, json.dumps([_p])] + sys.argv[2:],
+                    capture_output=True, text=True, timeout=max(2.0, min(_per, _left)), env=_env,
+                )
+                _out = (_r.stdout or "") + (_r.stderr or "")
+            except subprocess.TimeoutExpired as _te:
+                _part = _te.stdout or b""
+                if isinstance(_part, bytes):
+                    _part = _part.decode("utf-8", "replace")
+                for _ln in _part.splitlines():
+                    if _ln.startswith("HYGIENE: ") and _ln not in _hyg:
+                        _hyg.append(_ln)
+                _hyg.append("HYGIENE: %s: hygiene check timed out (partial output above, if any); inspect this file manually" % _p)
+                continue
+            except Exception as _e:
+                _hyg.append("HYGIENE: %s: hygiene check error %s: %s" % (_p, type(_e).__name__, _e))
+                continue
+            if _r.returncode != 0:
+                # advisory only: a crashed hygiene child (e.g. OOM) must not become a hard deterministic failure
+                _hyg.append("HYGIENE: %s: hygiene check crashed (exit %d); inspect this file manually" % (_p, _r.returncode))
+            for _ln in _out.splitlines():
+                if _ln.startswith("hygiene checked: "):
+                    _v = _ln[len("hygiene checked: "):]
+                    if _v != "(no tabular/zip deliverables yet)":
+                        _checked.append(_v)
+                elif _ln.startswith("HYGIENE: "):
+                    if _ln not in _hyg:
+                        _hyg.append(_ln)
+                elif _ln.strip() and not _ln.startswith("hygiene: no placeholder"):
+                    _tail.append(_ln)
+        print("hygiene checked: " + (", ".join(_checked) if _checked else "(no tabular/zip deliverables yet)"))
+        for _ln in _hyg[:40]:
+            print(_ln)
+        if not _hyg:
+            print("hygiene: no placeholder or stale-archive issues found")
+        for _ln in _tail[:10]:
+            print(_ln)
+        sys.exit(0)
 paths = json.loads(sys.argv[1])
 roots = [os.path.realpath(r) for r in sys.argv[2:] if os.path.isdir(r)]
 TOK = re.compile(r"^(TBD|TODO|NaN|XXX+|\?\?\?|PLACEHOLDER|<[^>]*>|FILL[_ ]?IN)$", re.I)
 XL_ERR = re.compile(r"^#(REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!|NULL!|CALC!|SPILL!)$", re.I)
 NA = re.compile(r"^(N/A|NA|null|none|-)$", re.I)
 NUM = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*[%a-zA-Z/°]*$")
-issues = []
+class _IssueList(list):
+    # v3.12 r2: echo each finding immediately (flushed) so that if this check is killed by a timeout,
+    # the findings made so far are still in the captured output.
+    def append(self, x):
+        list.append(self, x)
+        try:
+            if os.environ.get("PLE_HYGIENE_CHILD") == "1":
+                print("HYGIENE: " + str(x), flush=True)
+        except Exception:
+            pass
+
+issues = _IssueList()
 
 def numlike(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) or (isinstance(v, str) and bool(NUM.match(v.strip())) and any(c.isdigit() for c in v))
@@ -1347,6 +1445,31 @@ if not seen:
 '''
 
 
+BASELINE_FILE = "/tmp/ple_baseline.json"
+
+
+async def snapshot_ex(session: Session, hints: list[str]) -> tuple[dict[str, dict[str, Any]], bool]:
+  """Like snapshot(), plus a flag telling whether the snapshot actually ran and printed a JSON object."""
+  wd = session.workdir
+  roots = [wd] + [p for p in ("/filesystem", "/app") if p != wd]
+  cmd = (
+      "python3 -c " + shlex.quote(SNAPSHOT_SCRIPT) + " " + shlex.quote(json.dumps(hints))
+      + " " + " ".join(shlex.quote(x) for x in roots)
+  )
+  try:
+    res = await session.exec(cmd + " 2>/dev/null", timeout_sec=180)
+    if res.get("timed_out") or res.get("exit_code") not in (0, None):
+      return {}, False
+    data = json.loads(str(res.get("output") or "").strip() or "null")
+    if isinstance(data, dict):
+      return data, True
+    return {}, False
+  except Cancelled:
+    raise
+  except Exception:
+    return {}, False
+
+
 async def snapshot(session: Session, hints: list[str]) -> dict[str, dict[str, Any]]:
   """Hash deliverable-candidate files in the task container (baseline at recon, compared later)."""
   wd = session.workdir
@@ -1434,6 +1557,8 @@ class Recon:
     self.mcp: dict[str, MCP] = {}
     self.mcp_catalog = ""
     self.baseline: dict[str, dict[str, Any]] = {}
+    self.baseline_ok = False
+    self.baseline_path = ""
     self.baseline_summary = ""
 
 
@@ -1448,7 +1573,21 @@ async def recon(session: Session) -> Recon:
   r.tools = clip(str(res.get("output") or ""), 3_000)
   r.hints = deliverable_hints(session.instruction)
   r.validators = discover_validators(r.index)
-  r.baseline = await snapshot(session, r.hints)
+  r.baseline, snap_ok = await snapshot_ex(session, r.hints)
+  # v3.12 r3: the snapshot's own success flag decides; no second snapshot run (which could time out again).
+  r.baseline_ok = snap_ok
+  if snap_ok:
+    try:
+      payload = json.dumps({p: i.get("h") for p, i in r.baseline.items()}).encode("utf-8")
+      w = await session.write_bytes(BASELINE_FILE, payload)
+      if isinstance(w, dict) and w.get("ok") is False:
+        r.baseline_ok = False
+      else:
+        r.baseline_path = BASELINE_FILE
+    except Cancelled:
+      raise
+    except Exception:
+      r.baseline_ok = False
   r.baseline_summary = baseline_summary(r.baseline)
   catalog = []
   for s in session.mcp_servers:
@@ -1970,6 +2109,9 @@ def _check_ifc(p, size):
                         ox = min(ax1, bx1) - max(ax0, bx0)
                         oy = min(ay1, by1) - max(ay0, by0)
                         if ox > eps and oy > eps:
+                            # v3.12: buildings stacked vertically (e.g. podium + tower) share a footprint but do not clash
+                            if None not in (az0, az1, bz0, bz1) and (min(az1, bz1) - max(az0, bz0)) < -eps:
+                                continue
                             overlaps.append("%s vs %s (dx=%.2f, dy=%.2f)" % (na, nb, ox, oy))
                 if overlaps:
                     diags.append(
@@ -2056,10 +2198,60 @@ for r in roots:
         if os.path.basename(d).lower() in ("output", "outputs", "deliverables", "submission"):
             for f in sorted(files):
                 show(os.path.join(d, f))
+# v3.12 r2: root-level files are inspected only if they are delivered, i.e. new or modified since the
+# recon baseline (passed as a trailing "PLE_BASELINE:<json {realpath: sha256[:16]}>" argument). Read-only
+# inputs shipped in the workdir root (task files, background IFCs, templates) are skipped, so a broken
+# input can never block PASS. Without a baseline argument every root file is inspected (legacy call).
+# v3.12 r3: the baseline is passed as "PLE_BASELINE_FILE:<path>" (a JSON file written once by recon), so a
+# large baseline cannot exceed the per-argument limit (MAX_ARG_STRLEN, 128 KiB). "PLE_BASELINE_SKIP" disables
+# the root fallback (untrusted baseline: v3.9 behaviour). "PLE_BASELINE:<json>" is still accepted.
+_baseline = None
+_root_skip = False
+for _a in sys.argv[1:]:
+    if _a == "PLE_BASELINE_SKIP":
+        _root_skip = True
+    elif _a.startswith("PLE_BASELINE_FILE:"):
+        try:
+            with open(_a[len("PLE_BASELINE_FILE:"):]) as _fh:
+                _baseline = json.load(_fh)
+        except Exception:
+            _root_skip = True
+    elif _a.startswith("PLE_BASELINE:"):
+        try:
+            _baseline = json.loads(_a[len("PLE_BASELINE:"):])
+        except Exception:
+            _root_skip = True
+
+def _root_delivered(p):
+    if _root_skip:
+        return False
+    if not isinstance(_baseline, dict):
+        return True
+    # snapshot keys are <realpath(root)>/<name>, so a symlinked file keeps its own name
+    _k = os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))
+    if _k in _baseline:
+        prev = _baseline[_k]
+    elif p in _baseline:
+        prev = _baseline[p]
+    else:
+        prev = _baseline.get(os.path.realpath(p))
+    if prev is None:
+        return True
+    try:
+        import hashlib
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()[:16] != prev
+    except OSError:
+        return False
+
 for f in sorted(os.listdir(roots[0])) if roots else []:
     p = os.path.join(roots[0], f)
     if os.path.isfile(p) and f.lower().endswith((".docx", ".xlsx", ".pdf", ".zip", ".ifc", ".md", ".csv")) and p not in seen:
-        pass
+        if _root_delivered(p):
+            show(p)
 if not seen:
     print("(no deliverable files found yet)")
 '''
@@ -2068,9 +2260,11 @@ if not seen:
 async def deliverable_status(session: Session, rc: Recon) -> str:
   wd = session.workdir
   roots = [wd] + [p for p in ("/filesystem", "/app") if p != wd]
+  # v3.12 r3: untrusted baseline -> skip the root fallback (v3.9 behaviour) instead of scanning all root inputs
+  base_arg = " " + shlex.quote("PLE_BASELINE_FILE:" + rc.baseline_path if rc.baseline_ok and rc.baseline_path else "PLE_BASELINE_SKIP")
   cmd = (
       "python3 -c " + shlex.quote(STATUS_SCRIPT) + " " + shlex.quote(json.dumps(rc.hints))
-      + " " + " ".join(shlex.quote(x) for x in roots)
+      + " " + " ".join(shlex.quote(x) for x in roots) + base_arg
   )
   res = await session.exec(cmd + " 2>&1", timeout_sec=120)
   return clip(str(res.get("output") or ""), 8000)
@@ -2306,8 +2500,10 @@ class Tools:
     if self.rc.mcp:
       total_mcp = sum(len(c.tools) for c in self.rc.mcp.values())
       if self.mcp_projected:
-        tools += [self.mcp_native[n] for n in sorted(self.mcp_bound)]
+        # v3.12 r2: fixed MCP tools first, bound tools appended after them, so binding a new tool only
+        # extends the tail of the tools array and the cached prompt prefix stays stable.
         tools += [MCP_CALL, MCP_SCHEMA, MCP_BIND]
+        tools += [self.mcp_native[n] for n in self.mcp_bound]
       elif 0 < total_mcp <= MCP_DIRECT_MAX_TOOLS:
         seen_names: set[str] = set(BUILTIN_TOOL_NAMES)
         for client in self.rc.mcp.values():
@@ -2597,14 +2793,27 @@ def _compact_aggressive(messages: list[dict[str, Any]]) -> int:
   head = messages[:2]  # system + initial user task
   # Find a safe tail cut point that does not orphan role=="tool" messages
   tail_start = max(2, len(messages) - 4)
-  while tail_start > 2 and messages[tail_start].get("role") == "tool":
+  # v3.12 r3: also step back over user turns so the kept tail never starts with a user message right after messages[1]
+  while tail_start > 2 and messages[tail_start].get("role") in ("tool", "user"):
     tail_start -= 1
   if tail_start > 2:
     dropped = messages[2:tail_start]
     dropped_chars = size_of(dropped)
-    notice = {"role": "user", "content": f"[harness] {len(dropped)} earlier conversation turns were dropped to stay within the model context window. Continue from the current workspace state."}
-    messages[2:tail_start] = [notice]
-    removed += max(0, dropped_chars - len(notice["content"]))
+    notice_text = f"[harness] {len(dropped)} earlier conversation turns were dropped to stay within the model context window. Continue from the current workspace state."
+    # v3.12 r2: merge the notice into the initial user task message instead of inserting a second
+    # consecutive user message after it.
+    first = head[1] if len(head) > 1 else None
+    if first is not None and first.get("role") == "user" and isinstance(first.get("content"), str):
+      if notice_text not in first["content"]:
+        first["content"] = first["content"] + "\n\n" + notice_text
+      messages[2:tail_start] = []
+    elif first is not None and first.get("role") == "user" and isinstance(first.get("content"), list):
+      if not any(isinstance(b, dict) and b.get("text") == notice_text for b in first["content"]):
+        first["content"] = list(first["content"]) + [{"type": "text", "text": notice_text}]
+      messages[2:tail_start] = []
+    else:
+      messages[2:tail_start] = [{"role": "user", "content": notice_text}]
+    removed += max(0, dropped_chars - len(notice_text))
   return removed
 
 
@@ -2737,6 +2946,9 @@ class Agent:
     self.last_error = None
     phase_start = self.steps
     last_tok_compact_call = self.budget.calls
+    tok_compact_floor: int | None = None  # v3.12: prompt_tokens level after the last effective token-triggered compaction
+    tok_floor_pending = False  # v3.12 r2: capture the floor from the first prompt AFTER the compaction
+    char_compact_floor: int | None = None  # v3.12 r2: char size after the last effective char-triggered compaction
     while True:
       if self.s.cancelled.is_set():
         raise Cancelled()
@@ -2747,11 +2959,26 @@ class Agent:
       if self.budget.total > TOKEN_CAP * TOKEN_SOFT and label != "wrap":
         await self.s.log(f"{label}: token soft limit reached ({self.budget.total})")
         break
-      need_char_compact = size_of(messages) > CONTEXT_CHARS
+      if tok_floor_pending:
+        # last_prompt_tokens now reflects the prompt sent after the compaction
+        tok_floor_pending = False
+        tok_compact_floor = self.budget.last_prompt_tokens if self.budget.last_prompt_tokens >= PROMPT_TOKEN_COMPACT_THRESHOLD else None
+      cur_chars = size_of(messages)
+      need_char_compact = cur_chars > CONTEXT_CHARS and (
+          char_compact_floor is None or cur_chars >= char_compact_floor + CHAR_COMPACT_HYSTERESIS
+      )
+      if cur_chars <= CONTEXT_CHARS:
+        char_compact_floor = None
       need_tok_compact = (
           PROMPT_TOKEN_COMPACT_THRESHOLD > 0
           and self.budget.last_prompt_tokens >= PROMPT_TOKEN_COMPACT_THRESHOLD
           and self.budget.calls > last_tok_compact_call
+          # hysteresis: after an effective compaction, wait until the prompt grew by another 100K tokens,
+          # so a prompt that stays just above the threshold does not rewrite history on every step
+          and (
+              tok_compact_floor is None
+              or self.budget.last_prompt_tokens >= min(tok_compact_floor + 100_000, TOK_COMPACT_CEILING)
+          )
       )
       if need_char_compact or need_tok_compact:
         removed = compact(messages)
@@ -2759,6 +2986,11 @@ class Agent:
           removed = compact(messages, keep_recent=2, cut=400)
         if need_tok_compact:
           last_tok_compact_call = self.budget.calls
+          if removed > 0:
+            tok_floor_pending = True  # captured at the top of the next iteration, after the next chat
+          # removed == 0 (nothing compactable yet): keep the previous floor; retried on the next call
+        if need_char_compact:
+          char_compact_floor = size_of(messages) if removed > 0 else cur_chars
         if removed > 0:
           reason = f"prompt_tokens={self.budget.last_prompt_tokens}" if need_tok_compact else f"chars={size_of(messages)}"
           await self.s.log(f"{label}: proactively compacted context ({reason}), removed {removed} chars")
@@ -2900,15 +3132,54 @@ def context_block(session: Session, rc: Recon) -> str:
 
 def _postfix_failure_summary(label: str, status: str) -> str:
   """Explicitly surface contract-verification and deterministic hygiene failures after Fix."""
-  hits = [tok for tok in DET_ERROR_TOKENS if tok in status]
-  lines = [ln.strip() for ln in status.splitlines() if "CONTRACT VERIFICATION ERROR" in ln or any(tok in ln for tok in DET_ERROR_TOKENS)]
+  hits = det_error_hits(status)
+  lines = [
+      ln.strip() for ln in status.splitlines()
+      if "CONTRACT VERIFICATION ERROR" in ln or any(tok in ln for tok in DET_ERROR_TOKENS)
+      or any(rx.search(ln) for rx in DET_LINE_RES)
+  ]
   if not hits:
     return f"{label}: PASS (no CONTRACT VERIFICATION ERROR or deterministic error tokens)"
   detail = " | ".join(dict.fromkeys(lines))
   return f"{label}: FAILURE surfaced: tokens={hits}; " + clip(detail, 1500)
 
 
-DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "UNIT SCALE WARNING:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:", "CORRUPT ", "py_compile: FAIL")
+# v3.12: "UNIT SCALE WARNING:" is advisory (it fires on valid metric site models placed in survey/UTM
+# coordinates); it is still shown to the reviewer, but no longer blocks PASS by itself.
+DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:")
+# Only STATUS_SCRIPT prints these, on its "<path>  <n> bytes ..." lines; anchoring keeps free text such as
+# /tmp/ple_verify_all.py stdout (e.g. "Checked CORRUPT archives: 0") from counting as a deterministic error.
+DET_LINE_RES = (
+    re.compile(r"^.+?\s{2}\d+ bytes\b.*\barchive: CORRUPT\b"),
+    re.compile(r"^.+?\s{2}\d+ bytes\b.*\bpy_compile: FAIL\b"),
+)
+
+
+def det_error_hits(status: str) -> list[str]:
+  """Deterministic error tokens present in a deliverable status (hard blockers only)."""
+  # v3.12 r2: stdout of a passing /tmp/ple_verify_all.py run is the contract's own report and may quote
+  # token-like words; it is not scanned. Output after CONTRACT VERIFICATION ERROR/timeout still counts.
+  scan_lines = []
+  in_pass_stdout = False
+  for ln in status.splitlines():
+    if ln.startswith("CONTRACT VERIFICATION PASS:"):
+      in_pass_stdout = True
+      continue
+    if ln.startswith(("CONTRACT VERIFICATION ERROR:", "hygiene checked:", "New or modified real deliverable", "NO new or modified real deliverable")):
+      in_pass_stdout = False
+    if not in_pass_stdout:
+      scan_lines.append(ln)
+  scanned = "\n".join(scan_lines)
+  hits = [tok for tok in DET_ERROR_TOKENS if tok in scanned]
+  for ln in scan_lines:
+    for rx, label in zip(DET_LINE_RES, ("CORRUPT ", "py_compile: FAIL")):
+      if rx.search(ln) and label not in hits:
+        hits.append(label)
+  return hits
+
+
+def has_det_error(status: str) -> bool:
+  return bool(det_error_hits(status))
 
 
 async def solve(session: Session) -> str:
@@ -2935,8 +3206,11 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
   total = (session.deadline - session.started) if session.deadline else None
   long_task = total is None or total > 900
 
+  if ABLATION_BARE:
+    await session.log("ablation: PLE_ABLATION=bare (dev-only): plan, deterministic gates and review/fix disabled")
+
   plan = ""
-  if long_task:
+  if long_task and not ABLATION_BARE:
     plan_until = None if total is None else session.started + total * PLAN_SHARE
     plan_msgs = [
         {"role": "system", "content": SYSTEM + "\n\n" + PLANNER},
@@ -2958,6 +3232,12 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
   watch = DeliveryWatch(session, rc, total)
   summary = await agent.run(work, False, work_until, "work", final=True, watch=watch, phase_steps=WORK_MAX_STEPS)
   delivered = await watch.refresh()
+  if ABLATION_BARE:
+    # Bare loop: no early-delivery push, no status/hygiene gates, no review or fix rounds.
+    final = summary or session.final_message or "(bare ablation: work loop ended)"
+    session.final_message = final
+    await session.log(f"after work (ablation bare): tokens={budget.total}; delivered={delivered}")
+    return final
   # The worker stopped on its own without delivering: push it once more while execution time remains.
   if not delivered and agent.last_error is None and agent.before(work_until, 120) and budget.total <= TOKEN_CAP * TOKEN_SOFT:
     await session.log("work ended with no real deliverable; injecting early-delivery directive")
@@ -3005,7 +3285,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       verdict = f"REVIEW_ERROR: {review_err}"
     first = verdict.strip().splitlines()[0].strip("*_ .#").upper() if verdict.strip() else ""
     missing = "MISSING:" in status or "no deliverable files found" in status or not delivered
-    det_error = any(tok in status for tok in DET_ERROR_TOKENS)
+    det_error = has_det_error(status)
     await session.log(f"review {rounds}: {verdict[:1200]}")
     if review_err:
       if not missing and not det_error:
@@ -3023,7 +3303,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     if missing:
       note += "Some required deliverables appear to be missing or are still unchanged shipped stubs/placeholders. Write every required deliverable to its exact path now.\n\n"
     if det_error:
-      note += "Deterministic deliverable checks flagged one or more errors, unit-scale warnings, or geometry overlap warnings in the status below. You MUST fix every deterministic error and warning before finishing.\n\n"
+      note += "Deterministic deliverable checks flagged one or more errors or geometry overlap warnings in the status below. You MUST fix every deterministic error and warning before finishing. A UNIT SCALE WARNING is only a heuristic hint: fix scaling only if the geometry is really mis-scaled (metric site models in survey/UTM coordinates legitimately have large coordinates).\n\n"
     work.append({"role": "user", "content": note + f"Deterministic deliverable status:\n{status}\n\nFix every gap cohesively in as few iterations as possible (prefer edit_file for targeted edits to existing files, batch related edits, and run one comprehensive build-and-verify script per pass), re-run your checks, and make sure each deliverable is written to its required path. Then reply with your updated summary."})
     summary = await agent.run(work, False, fix_until, f"fix{rounds}", final=True, watch=watch, phase_steps=FIX_MAX_STEPS) or summary
     if agent.last_error:
@@ -3039,8 +3319,8 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     post_report, post_delivered = await delivery_report(session, rc)
     post = post_status + "\n" + post_report
     post_missing = "MISSING:" in post or "no deliverable files found" in post or not post_delivered
-    post_det = any(tok in post for tok in DET_ERROR_TOKENS)
-    prev_det = any(tok in status for tok in DET_ERROR_TOKENS)
+    post_det = has_det_error(post)
+    prev_det = has_det_error(status)
     await session.log(
         f"post-fix hygiene (fix rounds used={rounds}/{MAX_FIX_ROUNDS}): det_error={post_det} (before={prev_det}); "
         f"delivered={post_delivered}; status: {post[:1500]}"
@@ -3049,7 +3329,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     status, delivered = post, post_delivered
     left = session.time_left()
     if (
-        post_det and rounds < MAX_FIX_ROUNDS and agent.last_error is None
+        post_det and rounds <= MAX_FIX_ROUNDS and agent.last_error is None
         and (left is None or left >= 180)
         and budget.total <= TOKEN_CAP * TOKEN_SOFT
     ):
@@ -3066,7 +3346,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       rep_status = await deliverable_status(session, rc)
       rep_report, delivered = await delivery_report(session, rc)
       status = rep_status + "\n" + rep_report
-      await session.log(f"after post-fix repair: det_error={any(tok in status for tok in DET_ERROR_TOKENS)}; status: {status[:1500]}")
+      await session.log(f"after post-fix repair: det_error={has_det_error(status)}; status: {status[:1500]}")
       await session.log(_postfix_failure_summary("after post-fix repair", status))
   except Cancelled:
     raise
