@@ -34,3 +34,5 @@ A long synthetic diagnostic stream puts a formula error, archive CRC error or py
 ## Candidate regression status
 
 The v3.12 regression suite (25 checks, including 10b) passed against the v3.13 candidate with IfcOpenShell installed; malformed synthetic IFC fixtures produced ignored destructor warnings from IfcOpenShell 0.8.4, without assertion failures. The ablation suite initially encountered a SOCKS proxy initialization dependency on the cloud host, then passed all four checks in a clean, credential-free environment, including comparison with the pre-switch harness. The new clipping regression passed. The test suites use synthetic/fake model interactions; they do not demonstrate live-model improvement. No Docker smoke or new dev scores were obtained.
+
+A candidate-only GitHub Actions workflow is prepared to run the official Docker **build** on a standard public Linux runner, with read-only repository permissions and no model secret, when the `ple-v313-candidate` branch is pushed. The workflow has not been executed; even a passing build is not a connectivity/smoke/MCP test. It pins the official kit revision used here (`40357c9`).
