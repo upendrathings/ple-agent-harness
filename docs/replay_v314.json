@@ -1,0 +1,131 @@
+{
+  "experiment": {
+    "basic_errors": 0,
+    "cases": [
+      {
+        "errors": 130,
+        "inventory": {
+          "Busway": 1,
+          "Pipe": 1,
+          "Rack": 126,
+          "Tray": 1
+        },
+        "label": false,
+        "parent": false,
+        "rules": {
+          "IfcShapeRepresentation.CorrectItemsForType": 129,
+          "IfcSpatialStructureElement.WR41": 1
+        }
+      },
+      {
+        "errors": 1,
+        "inventory": {
+          "Busway": 1,
+          "Pipe": 1,
+          "Rack": 126,
+          "Tray": 1
+        },
+        "label": true,
+        "parent": false,
+        "rules": {
+          "IfcSpatialStructureElement.WR41": 1
+        }
+      },
+      {
+        "errors": 129,
+        "inventory": {
+          "Busway": 1,
+          "Pipe": 1,
+          "Rack": 126,
+          "Tray": 1
+        },
+        "label": false,
+        "parent": true,
+        "rules": {
+          "IfcShapeRepresentation.CorrectItemsForType": 129
+        }
+      },
+      {
+        "errors": 0,
+        "inventory": {
+          "Busway": 1,
+          "Pipe": 1,
+          "Rack": 126,
+          "Tray": 1
+        },
+        "label": true,
+        "parent": true,
+        "rules": {}
+      }
+    ],
+    "claim_advisory": "Inventory review required: 6 CRAHs claimed, 0 matching elements in displayed ObjectTypes | 6 PDUs claimed, 0 matching elements in displayed ObjectTypes. An alias or omitted group can explain a difference. Inspect the IFC and source schedule. Resolve discrepancies before PASS or correct the unsupported claims.",
+    "extra_diagnostics": [
+      "IFC REPLAY ERROR:"
+    ],
+    "ifcopenshell": "0.8.4"
+  },
+  "exported": 6,
+  "scope": "Historical rewards. Fresh diagnostic replay only, without any regrading.",
+  "tasks": {
+    "data-center-site-model": {
+      "base_gate": true,
+      "model": "gemini-3.5-flash-lite",
+      "replay_gate": true,
+      "reward": 0.0,
+      "total_cached_tokens": 10357005,
+      "total_completion_tokens": 181035,
+      "total_prompt_tokens": 11539999,
+      "total_steps": 190
+    },
+    "data-hall-mep-routing": {
+      "base_gate": false,
+      "model": "gemini-3.1-flash-lite",
+      "replay_gate": true,
+      "reward": 0.0,
+      "total_cached_tokens": 1565253,
+      "total_completion_tokens": 31110,
+      "total_prompt_tokens": 2160446,
+      "total_steps": 120
+    },
+    "foundation-strategy": {
+      "base_gate": true,
+      "model": "gemini-3.1-flash-lite",
+      "replay_gate": true,
+      "reward": 0.0,
+      "total_cached_tokens": 597051,
+      "total_completion_tokens": 9654,
+      "total_prompt_tokens": 861628,
+      "total_steps": 53
+    },
+    "frame-extension-method": {
+      "base_gate": false,
+      "model": "gemini-3.1-flash-lite",
+      "replay_gate": false,
+      "reward": 0.1243,
+      "total_cached_tokens": 678771,
+      "total_completion_tokens": 8521,
+      "total_prompt_tokens": 1006734,
+      "total_steps": 44
+    },
+    "mv-conveyance-study": {
+      "base_gate": false,
+      "model": "gemini-3.5-flash-lite",
+      "replay_gate": false,
+      "reward": 0.096832,
+      "total_cached_tokens": 4203072,
+      "total_completion_tokens": 37634,
+      "total_prompt_tokens": 4689093,
+      "total_steps": 107
+    },
+    "roof-deck-design": {
+      "base_gate": false,
+      "model": "gemini-3.1-flash-lite",
+      "replay_gate": false,
+      "reward": 0.042857,
+      "total_cached_tokens": 1425572,
+      "total_completion_tokens": 18871,
+      "total_prompt_tokens": 2026153,
+      "total_steps": 77
+    }
+  }
+}

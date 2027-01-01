@@ -2,6 +2,10 @@
 
 Flow for each task:
 
+v3.14 adds: replay an explicitly requested self-contained IFC generator on a
+fresh output path, inspect its element inventory and check strict schema rules.
+Restrict hygiene checks to changed files and prioritize hard findings.
+
 v3.13 adds: preserve detected hard-error types and missing-file signals when
 status text is clipped for reviewer context, with zero additional model calls.
 
@@ -185,6 +189,7 @@ Operating rules:
 - Keep tool output small: filter with grep/head, extract text from PDFs with pdftotext -layout, and avoid dumping whole manuals.
 - Verbatim catalogue/spec grounding: never invent component, material, product, or code IDs (or combinations of them). Every referenced ID must be copied verbatim from the task's provided reference tables, catalogues or specifications, and cross-checked against those sources in code before you write it.
 - Exhaustive requirement register: when the deliverables include a requirement/constraint register, enumerate every hard requirement from the specification with its exact values, units and source clause, rather than filing a partial sample.
+- For generated deliverables, verify the final product after each rewrite. Reconcile expected and observed quantities, required IDs and endpoints against the inputs. Reopen IFC files and run strict validation with ifcopenshell.validate.validate(model, logger, express_rules=True). A successful shell exit alone does not establish completeness. Never claim checks or counts without evidence.
 - Never modify or delete project input files. Stop background processes you started before finishing.
 - When finished, reply with a concise final summary: each deliverable path, what it contains, key results and assumptions, and the checks you ran and their outcomes. The graders read this summary."""
 
@@ -216,7 +221,7 @@ Verify independently and by execution. Do not trust the worker's own checker or 
 1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, ZERO-BYTE FILE ERROR, CORRUPT FILE ERROR, HEADER-ONLY SHEET ERROR, FORMULA ERROR, IFC EXPRESS ERROR, IFC REPRESENTATION ERROR, IFC EMPTY GEOMETRY ERROR, SYNTAX ERROR, or IFC OVERLAP WARNING is present. A UNIT SCALE WARNING is a heuristic hint, not proof: check the actual coordinates and element sizes on the file (site models in metres placed in survey/UTM/state-plane coordinates legitimately have very large coordinates) and flag it only if the geometry is really mis-scaled.
 2. Task-provided validators / oracles: if the workspace ships a validator, verifier, or oracle client script, run it independently against the deliverable during review and confirm every check passes.
 3. Anti-self-deception: NEVER trust a self-written checker's "0 errors", "0 clashes", or "PASS" printout without reading the checker script's code to confirm no checks are hardcoded, stubbed, skipped, or returning constant zeros. Always verify physical coordinate ranges, bounding boxes, and unit consistency directly on the generated deliverable file itself.
-4. Script deliverables: run each script exactly as the task's CLI contract specifies (same arguments, working directory and inputs), then open and inspect the artifact it generates.
+4. Script deliverables: run the final revision with the exact CLI contract and inspect its generated product. Reconcile required, measured and claimed quantities by class and ID after the last edit. For IFC, use ifcopenshell.validate.validate(model, logger, express_rules=True), then separately check inventory, connectivity and clearances. A failed check command leaves that check unresolved. Report missing evidence rather than inferring success.
 5. Write your OWN verification script under /tmp, derived directly from the task's written constraints and from any contract, worked-example or template documents (e.g. under docs/ or templates/). Use it to test geometry/clash/schema rules (e.g. intersections over all relevant element pairs, including background elements), formula and numeric validity, and exact contract diffs against the example or template where applicable.
 6. Package hygiene: scan CSV/JSON/XLSX deliverables for placeholder strings (TBD, TODO, NaN, XXX, and N/A in numeric columns). If a constraint register is required, confirm it covers every hard governing requirement and cites no superseded document. If a zip archive is a deliverable, confirm it was rebuilt after the final edit and is not older than the loose files it packages.
 7. If task application (MCP) tools are available: read the applications back and confirm every required side effect actually happened (e.g. filed documents, updated cases or work packages, logged records), and confirm each named deliverable file exists at the exact requested path and opens cleanly.
@@ -853,6 +858,12 @@ def deliverable_hints(instruction: str) -> list[str]:
     line_start = instruction.rfind("\n", 0, m.start()) + 1
     context = instruction[max(line_start, m.start() - 160) : m.end() + 40]
     looks_output = "output" in p.lower() or "deliver" in p.lower() or DELIVER_WORDS.search(context)
+    # A generator's optional preview and a named optional sidecar are not extra deliverables.
+    nearby = instruction[max(0, m.start()-115):m.start()]
+    if re.search(r"\boptional(?: side file)?\)?[ \t*—:-]*(?:You may write\s+)?[ \t`]*$", nearby, re.I):
+      continue
+    if re.search(r"sys\.argv\[1\].{0,24}\bdefault[ \t:`]*$", nearby, re.I):
+      continue
     if looks_output and p not in found and not p.lower().endswith("task.md"):
       found.append(p)
   return found[:30]
@@ -922,6 +933,8 @@ if os.environ.get("PLE_HYGIENE_CHILD") != "1" and len(json.loads(sys.argv[1])) >
                 elif _ln.strip() and not _ln.startswith("hygiene: no placeholder"):
                     _tail.append(_ln)
         print("hygiene checked: " + (", ".join(_checked) if _checked else "(no tabular/zip deliverables yet)"))
+        # Preserve late hard findings even when a preceding file produced many advisories.
+        _hyg.sort(key=lambda line: "ERROR:" not in line)
         for _ln in _hyg[:40]:
             print(_ln)
         if not _hyg:
@@ -1260,6 +1273,16 @@ def _check_ifc_express(label, data):
             try:
                 _iv.validate(model, logger, express_rules=True)
                 allt = list(getattr(logger, "statements", None) or [])
+                # Preserve other strict WHERE rules (including spatial hierarchy errors).
+                import collections
+                strict = collections.Counter(
+                    str(st.get("attribute")) for st in allt[len(stmts):]
+                    if isinstance(st, dict) and st.get("attribute") and
+                    str(st.get("level", "error")).lower() == "error" and
+                    st.get("attribute") != "IfcShapeRepresentation.CorrectItemsForType"
+                )
+                if strict:
+                    issues.append("IFC EXPRESS ERROR: %s: strict rules: %s" % (label, strict.most_common(6)))
                 # High-signal WHERE-rule violations enforced by graders
                 for st in allt[len(stmts):]:
                     msg = str(st.get("message") if isinstance(st, dict) else st)
@@ -1269,8 +1292,8 @@ def _check_ifc_express(label, data):
                     elif "IfcShapeRepresentationTypes" in msg and not rep_err_emitted:
                         issues.append("IFC REPRESENTATION ERROR: %s: %s" % (label, " ".join(msg.split())[:160]))
                         rep_err_emitted = True
-            except Exception:
-                pass
+            except Exception as exc:
+                issues.append("%s: strict IFC check incomplete (%s). Verify manually." % (label, type(exc).__name__))
             if stmts:
                 sample = [" ".join(str(st.get("message") if isinstance(st, dict) else st).split())[:160] for st in stmts[:3]]
                 issues.append("IFC EXPRESS ERROR: %s: %d schema violation(s): %s" % (label, len(stmts), " | ".join(sample)))
@@ -1441,6 +1464,7 @@ seen = []
 for i in issues:
     if i not in seen:
         seen.append(i)
+seen.sort(key=lambda line: "ERROR:" not in line)
 for i in seen[:40]:
     print("HYGIENE: " + i)
 if not seen:
@@ -1553,6 +1577,7 @@ def discover_validators(index_text: str) -> list[str]:
 
 class Recon:
   def __init__(self) -> None:
+    self.preview_cache: dict[tuple[str, str], str] = {}
     self.index = ""
     self.tools = ""
     self.hints: list[str] = []
@@ -2273,6 +2298,130 @@ async def deliverable_status(session: Session, rc: Recon) -> str:
   return _clip_diagnostics(str(res.get("output") or ""), 8000)
 
 
+# Only for newly produced, self-contained IFC programs with an explicit one-path CLI.
+# Like other tools this runs in the isolated task container, never in the model server.
+IFC_REPLAY_SCRIPT = r"""
+import collections, hashlib, json, os, pathlib, subprocess, sys, tempfile
+src = pathlib.Path(sys.argv[1])
+if src.is_symlink() or not src.is_file() or src.stat().st_size > 4*1024*1024:
+    sys.exit("Cannot verify generator path or size")
+data = src.read_bytes()
+if hashlib.sha256(data).hexdigest()[:16] != sys.argv[2]:
+    sys.exit("Generator changed after snapshot")
+import ifcopenshell
+from ifcopenshell import validate
+with tempfile.TemporaryDirectory(prefix="ple-ifc-") as tmp:
+    script = pathlib.Path(tmp, "generate.py")
+    script.write_bytes(data)
+    dest = pathlib.Path(tmp, "result.ifc")
+    # No shell, absolute output path, no extra files in the submission.
+    try:
+        run = subprocess.run([sys.executable, "-B", str(script), str(dest)], cwd=tmp,
+                             timeout=60, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        sys.exit("Generation exceeded replay budget")
+    if run.returncode:
+        sys.exit("Generator exited %s in scratch. Check the specified CLI in the project." % run.returncode)
+    if dest.is_symlink() or not dest.is_file() or not dest.stat().st_size:
+        print("IFC REPLAY ERROR: the single-output command produced no nonempty IFC at argv[1]")
+        sys.exit(0)
+    if dest.stat().st_size > 64*1024*1024:
+        sys.exit("IFC exceeds preview size limit")
+    try:
+        model = ifcopenshell.open(str(dest))
+    except Exception as exc:
+        print("IFC REPLAY ERROR: could not reopen generated IFC:", str(exc)[:240])
+        sys.exit(0)
+    elements = model.by_type("IfcElement")
+    counts = collections.Counter((x.is_a(), " ".join(str(x.ObjectType or "-").split())[:64])
+                                 for x in elements)
+    inventory = [[kind, role, n] for (kind,role),n in counts.most_common(32)]
+    print("IFC inventory (class, object type, count):", json.dumps(inventory),
+          "groups omitted:", max(0,len(counts)-32), flush=True)
+    log = validate.json_logger()
+    validate.validate(model, log, express_rules=True)
+    errors = [s for s in log.statements if str(s.get("level","error")).lower() == "error"]
+    if errors:
+        rules = collections.Counter(str(s.get("attribute") or "schema") for s in errors)
+        print("IFC REPLAY ERROR: %d strict validation errors" % len(errors), rules.most_common(8))
+        for rule,_ in rules.most_common(4):
+            s = next(s for s in errors if str(s.get("attribute") or "schema")==rule)
+            print(rule, " ".join(s.get("message","").split())[:300])
+    else:
+        print("Strict IFC check: 0 errors. Independently reconcile quantities, clearances and connectivity.")
+"""
+
+
+def ifc_generator(instruction: str, paths: list[str]) -> str | None:
+  """Recognize a narrow explicit contract. Never guess a CLI from a filename."""
+  if not re.search(r"\bself[- ]contained\b", instruction, re.I):
+    return None
+  if not re.search(r"\bIFC(?:2X3|4\w*)?\b", instruction, re.I):
+    return None
+  if not re.search(r"sys\.argv\[1\]", instruction) or re.search(r"argv\[(?:[2-9]|\d{2,})\]", instruction):
+    return None
+  names = {s for s in PATH_RE.findall(instruction) if s.lower().endswith(".py")}
+  if len(names) != 1:
+    return None
+  name = os.path.normpath(names.pop())
+  matches = [p for p in paths if p == name or (not os.path.isabs(name) and p.endswith("/" + name))]
+  return matches[0] if len(matches) == 1 else None
+
+
+async def replay_ifc(session: Session, rc: Recon, delivered: list[str], current: dict) -> str:
+  if not rc.baseline_ok:
+    return ""
+  source = ifc_generator(session.instruction, delivered)
+  if not source:
+    return ""
+  digest = current.get(source, {}).get("h")
+  if not digest or rc.baseline.get(source, {}).get("h") == digest:
+    return ""
+  key = (source, digest)
+  if key in rc.preview_cache:
+    return rc.preview_cache[key]
+  left = session.time_left()
+  if left is not None and left < 120:
+    return "IFC replay incomplete: insufficient time. Verify manually."
+  cmd = shlex.join(["python3", "-c", IFC_REPLAY_SCRIPT, source, digest])
+  res = await session.exec(cmd + " 2>&1", timeout_sec=100)
+  out = str(res.get("output") or "").strip()
+  if res.get("timed_out") or res.get("exit_code") != 0 or not out:
+    return "IFC replay incomplete. Check the exact CLI and strict schema manually. " + clip(out, 900)
+  report = _clip_diagnostics(out, 3800)
+  rc.preview_cache[key] = report
+  return report
+
+
+def inventory_claims(summary: str, status: str) -> str:
+  """Point the reviewer to quantity claims. Labels can differ, so never gate on a name alone."""
+  if "IFC inventory (class, object type, count):" not in status:
+    return ""
+  claims = re.findall(r"\b[1-9]\d{0,5}\s+[A-Z][A-Z0-9]{1,14}s\b", summary)
+  if not claims:
+    return ""
+  line = next((ln for ln in status.splitlines() if ln.startswith("IFC inventory (class, object type, count):")), "")
+  try:
+    rows, _ = json.JSONDecoder().raw_decode(line.split(": ", 1)[1])
+    counts = {}
+    for _, label, n in rows:
+      counts[label.upper()] = counts.get(label.upper(), 0) + int(n)
+  except (ValueError, TypeError, IndexError, AttributeError):
+    return ""
+  notes = []
+  for claim in dict.fromkeys(claims[:12]):
+    qty, plural = claim.split()
+    count = counts.get(plural[:-1], 0)
+    if count != int(qty):
+      notes.append(f"{claim} claimed, {count} matching elements in displayed ObjectTypes")
+  if not notes:
+    return ""
+  return ("\nInventory review required: " + " | ".join(notes) +
+          ". An alias or omitted group can explain a difference. Inspect the IFC and source "
+          "schedule. Resolve discrepancies before PASS or correct the unsupported claims.")
+
+
 async def delivery_report(session: Session, rc: Recon) -> tuple[str, list[str]]:
   """Compare current candidate files with the recon baseline; add package-hygiene checks."""
   current = await snapshot(session, rc.hints)
@@ -2289,9 +2438,18 @@ async def delivery_report(session: Session, rc: Recon) -> tuple[str, list[str]]:
   if unchanged_stubs:
     lines.append("Still unchanged shipped stubs/placeholders: " + ", ".join(unchanged_stubs[:20]))
   targets = list(delivered)
+  # Include changed empty/stub outputs, but never block on defects in unchanged source files.
   for p, i in current.items():
-    if i.get("loc") and p not in targets and not i.get("stub"):
+    if i.get("loc") and p not in targets and rc.baseline.get(p, {}).get("h") != i.get("h"):
       targets.append(p)
+  try:
+    replay = await replay_ifc(session, rc, delivered, current)
+    if replay:
+      lines.append(replay)
+  except Cancelled:
+    raise
+  except Exception as exc:
+    lines.append(f"IFC replay incomplete: {exc}. Review manually.")
   wd = session.workdir
   roots = [wd] + [p for p in ("/filesystem", "/app") if p != wd]
   cmd = (
@@ -2997,7 +3155,7 @@ class Agent:
         if removed > 0:
           reason = f"prompt_tokens={self.budget.last_prompt_tokens}" if need_tok_compact else f"chars={size_of(messages)}"
           await self.s.log(f"{label}: proactively compacted context ({reason}), removed {removed} chars")
-      if watch is not None and not read_only:
+      if watch is not None and not read_only and not ABLATION_BARE:
         directive = await watch.check(self.steps)
         if directive:
           messages.append({"role": "user", "content": directive})
@@ -3149,7 +3307,7 @@ def _postfix_failure_summary(label: str, status: str) -> str:
 
 # v3.12: "UNIT SCALE WARNING:" is advisory (it fires on valid metric site models placed in survey/UTM
 # coordinates); it is still shown to the reviewer, but no longer blocks PASS by itself.
-DET_ERROR_TOKENS = ("IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:")
+DET_ERROR_TOKENS = ("IFC REPLAY ERROR:", "IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:")
 # Only STATUS_SCRIPT prints these, on its "<path>  <n> bytes ..." lines; anchoring keeps free text such as
 # /tmp/ple_verify_all.py stdout (e.g. "Checked CORRUPT archives: 0") from counting as a deterministic error.
 DET_LINE_RES = (
@@ -3301,12 +3459,14 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     review_until = None
     if session.deadline is not None:
       review_until = time.monotonic() + max(60.0, (session.time_left() or 0) * 0.45)
+    claim_note = inventory_claims(summary, status)
     review = [
         {"role": "system", "content": SYSTEM + "\n\n" + REVIEWER},
         {"role": "user", "content": (
             f"# Task\n{task}\n\n{ctx}\n\n# Engineer's final summary\n{summary}"
             f"\n\n# Deterministic deliverable status (including baseline comparison and package hygiene)\n{status}"
             "\n\n# Review procedure: the engineer's summary above is an untrusted claim. First inspect the original task, the raw deliverables on disk, the deterministic status, and /tmp/ple_verify_all.py (if present: audit whether it covers every hard constraint in the task)."
+            + claim_note
             + (
                 "\n\n# Task application tools are available: read the applications back with the MCP tools and confirm "
                 "every required side effect happened, and that each named deliverable file exists at its exact path and opens."
@@ -3325,16 +3485,18 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     if review_err:
       if not missing and not det_error:
         break
-    elif not verdict.strip() or (first == "PASS" and not missing and not det_error):
+    elif (not verdict.strip() or first == "PASS") and not missing and not det_error:
       break
     left = session.time_left()
     if left is not None and left < 180:
       break
     fix_until = None if session.deadline is None else session.deadline - 90
-    if review_err:
-      note = "The independent review could not complete due to a model error, but deterministic checks flagged issues below that must be resolved.\n\n"
+    if review_err or not verdict.strip() or first == "PASS":
+      note = "The independent review left unresolved deterministic findings. Resolve them before finishing.\n\n"
     else:
       note = f"An independent reviewer checked your deliverables and found these gaps:\n{verdict}\n\n"
+    if claim_note:
+      note += claim_note + "\n"
     if missing:
       note += "Some required deliverables appear to be missing or are still unchanged shipped stubs/placeholders. Write every required deliverable to its exact path now.\n\n"
     if det_error:
