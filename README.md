@@ -4,9 +4,11 @@ A Python agent for [Physical-Engineering’s Last Exam](https://www.kaggle.com/c
 
 **Zero schema errors can coexist with twelve missing units.** A controlled replay of a saved data-hall generator found 130 strict validation errors. Two changes to an in-memory model removed them all. Six claimed cooling units and six power units were still absent. This finding led to separate checks for IFC rules and evidence of equipment counts.
 
-[Verification record](docs/verification_v314.md) · [Replay results](docs/replay_v314.json) · [Coverage of all 29 tasks](docs/dev_coverage.csv) · [Historical runs](docs/ledger.md)
+[Kaggle writeup](docs/writeup/writeup_final.md) · [Verification record](docs/verification_v314.md) · [Replay results](docs/replay_v314.json) · [Coverage of all 29 tasks](docs/dev_coverage.csv) · [Historical runs](docs/ledger.md)
 
 ![Verification workflow](docs/figures/fig1_architecture_v314.png)
+
+The [nominated snapshot](https://github.com/upendrathings/ple-agent-harness/commit/a5d4cfadeb15bc35f37912594e902a4b8d527475) fixes the executable, historical exports, figures and replication files. This branch adds the rendered writeup after the snapshot so its first line can identify that exact commit.
 
 ## Runtime
 
