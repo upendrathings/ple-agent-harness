@@ -1,0 +1,71 @@
+name: Plan-Verify | paired review of one archived IFC example
+on:
+  push:
+    branches: [ple-review-trial]
+    paths: ['.github/workflows/paired-review.yml', 'docs/tests/review_comparison.py']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model: Qwen3-4B-Instruct-2507
+            url: https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/75818336d16b082f8427aeac9d13afb6e7b983d9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+            digest: 3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597
+          - model: granite-3.3-2b-instruct
+            url: https://huggingface.co/ibm-granite/granite-3.3-2b-instruct-GGUF/resolve/5696108c96089f29893129f14ab5b1c66c32f3e2/granite-3.3-2b-instruct-Q4_K_M.gguf
+            digest: ac71e9e32c0bea919b409c5918f69ca74339854b0319c5065e4e9fb6d95c4852
+    timeout-minutes: 17
+    env:
+      LOCAL_MODEL: ${{ matrix.model }}
+      WEIGHTS_URL: ${{ matrix.url }}
+      SHA256: ${{ matrix.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check model and serve locally
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p local-weights
+          cd local-weights
+          curl -fsSL --retry 3 --max-time 300 -o model.gguf "$WEIGHTS_URL"
+          echo "$SHA256  model.gguf" | sha256sum -c -
+          umask 077
+          openssl rand -hex 32 > key
+          echo "::add-mask::$(cat key)"
+          bridge="127.0.0.1"
+          echo "BRIDGE_IP=$bridge" >> "$GITHUB_ENV"
+          docker run -d --name local-ple-review --network host --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            -v "$PWD:/models:ro" ghcr.io/ggml-org/llama.cpp@sha256:32ba20005892c83df1b9f609a27b5ccf58aa45e2f7539694a95c7dc971548461 \
+            --host "$bridge" --port 8091 --alias "$LOCAL_MODEL" --api-key-file /models/key \
+            -m /models/model.gguf --jinja -ngl 0 -t 4 -c 8192 -np 1 --temp 0 --seed 314
+          docker inspect --format '{{.Image}}' local-ple-review
+          for try in $(seq 1 60); do
+            if curl -fsS --max-time 4 -H "Authorization: Bearer $(cat key)" "http://$bridge:8091/v1/models" | grep -Fq "$LOCAL_MODEL"; then
+              echo "Ready: $LOCAL_MODEL"
+              exit 0
+            fi
+            test "$(docker inspect -f '{{.State.Running}}' local-ple-review)" = true || break
+            sleep 2
+          done
+          docker logs --tail 30 local-ple-review
+          exit 1
+      - name: Run paired diagnostic with zero-temperature constrained JSON
+        run: |
+          set -euo pipefail
+          export MODEL_API_KEY="$(cat "$RUNNER_TEMP/local-weights/key")"
+          echo "::add-mask::$MODEL_API_KEY"
+          export MODEL_BASE_URL="http://127.0.0.1:8091/v1"
+          python3 docs/tests/review_comparison.py
+      - name: Stop model and remove temporary key
+        if: always()
+        run: |
+          docker rm -f local-ple-review || true
+          rm -f "$RUNNER_TEMP/local-weights/key"
