@@ -1,0 +1,104 @@
+name: Plan-Verify integration with local Qwen (not a Neon score)
+on:
+  push:
+    branches: [ple-live-check-314]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ENTRY_SHA: a5d4cfadeb15bc35f37912594e902a4b8d527475
+      KIT_SHA: 40357c967e22240509792623c54ffd4a61e044d3
+      LOCAL_MODEL: Qwen3-4B-Instruct-2507
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ENTRY_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check pinned competition config and exports
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ENTRY_SHA"
+          git rev-parse HEAD:harness.py HEAD:protocol.py HEAD:submission.yaml
+          python -m pip install -q uv
+          git clone -q https://github.com/google-research/ple.git "$RUNNER_TEMP/ple"
+          cd "$RUNNER_TEMP/ple"
+          git checkout --detach "$KIT_SHA"
+          uv run python -m kit validate "$GITHUB_WORKSPACE"
+          uv run python -m kit artifacts "$GITHUB_WORKSPACE"
+      - name: Serve a checksum-verified open model on the runner's Docker bridge
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p local-weights
+          cd local-weights
+          curl -fsSL --retry 3 --max-time 300 -o model.gguf \
+            'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/75818336d16b082f8427aeac9d13afb6e7b983d9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf'
+          echo '3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597  model.gguf' | sha256sum -c -
+          umask 077
+          openssl rand -hex 32 > key
+          echo "::add-mask::$(cat key)"
+          bridge="$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')"
+          echo "BRIDGE_IP=$bridge" >> "$GITHUB_ENV"
+          docker run -d --name local-ple-qwen --network host --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            -v "$PWD:/models:ro" ghcr.io/ggml-org/llama.cpp:server \
+            --host "$bridge" --port 8091 --alias "$LOCAL_MODEL" --api-key-file /models/key \
+            -m /models/model.gguf --jinja -ngl 0 -t 4 -c 24576 -np 1 --temp 0 --seed 314
+          docker inspect --format '{{.Image}}' local-ple-qwen
+          for try in $(seq 1 60); do
+            if curl -fsS --max-time 4 -H "Authorization: Bearer $(cat key)" "http://$bridge:8091/v1/models" | grep -Fq "$LOCAL_MODEL"; then
+              echo "Ready: $LOCAL_MODEL"
+              exit 0
+            fi
+            test "$(docker inspect -f '{{.State.Running}}' local-ple-qwen)" = true || break
+            sleep 2
+          done
+          docker logs --tail 30 local-ple-qwen
+          exit 1
+      - name: Run unmodified PLE kit with a temporary local model declaration
+        run: |
+          set -euo pipefail
+          # Only this runner's detached checkout changes. Never push the local declaration.
+          python - <<'PY'
+          from pathlib import Path
+          import os
+          path = Path('submission.yaml')
+          src = path.read_text()
+          old = 'model_api: google-cloud/gemini-4-neon'
+          assert src.count(old)==1
+          path.write_text(src.replace(old, 'model_api: openai-compatible/' + os.environ['LOCAL_MODEL'] + '\nmodel_base_url: https://llm.example.org/v1'))
+          PY
+          test "$(git diff --name-only)" = submission.yaml
+          git -c user.name=integration -c user.email=integration@localhost commit -qm 'Local endpoint for integration only' -- submission.yaml
+          export MODEL_API_KEY="$(cat "$RUNNER_TEMP/local-weights/key")"
+          echo "::add-mask::$MODEL_API_KEY"
+          cd "$RUNNER_TEMP/ple"
+          uv run python -m kit check "$GITHUB_WORKSPACE" --cancel-test --work "$RUNNER_TEMP/check" --model-base-url "http://$BRIDGE_IP:8091/v1"
+      - name: Report individual stages without publishing model credentials
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP"
+          if test -f check/check.json; then
+            python - <<'PY'
+          import json, pathlib, re
+          data=json.loads(pathlib.Path("check/check.json").read_text())
+          for stage in data["stages"]:
+              print(stage["name"], stage["status"], stage["detail"][:450])
+          print("Local developer test only. No Neon inference or dev score.")
+          for log in sorted(pathlib.Path("check").glob("relay*.log")):
+              print(log.name)
+              for line in log.read_text(errors="replace").splitlines()[-30:]:
+                  if re.search(r'(?i)usage:|work step|model error|tool call|model retry|after work|work:|last_error|repeated|phase|timed out|failed',line):
+                      print(line[:230])
+          PY
+          fi
+          docker rm -f local-ple-qwen || true
+          rm -f local-weights/key
