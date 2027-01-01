@@ -1,114 +1,84 @@
-# PLE Plan-Verify v3.9: Deterministic Verification & Cache-Preserving Harness
+# PLE Plan-Verify v3.13: Preserve Verification Evidence Under Long-Horizon Budgets
 
-**Subtitle:** Zero-token IFC, archive, and formula verification gates plus 1.8M-char cache preservation for physical engineering on Gemini 4 Neon.
+**Subtitle:** Model-agnostic deterministic repair gates, cache-stable tool routing and evidence-preserving diagnostics for physical engineering.
 
-- **Repository:** https://github.com/upendrathings/ple-agent-harness (public, Apache-2.0)
-- **Harness code commit:** `3fbaf1c1727696388ced3979d6f4bf914e339d46` (identical `harness.py` on `main`)
-- **Primary Stage 2 Model (`model_api`):** `google-cloud/gemini-4-neon`
-- **Other Models Tested (Dev):** `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.6-flash`, `recursive/flint-v1.1:free` *(Section 4)*
-- **Dev Summary (6 exported dev tasks, free-tier Flash-Lite):** Best rewards `0.1243` (Civil), `0.0968` (Electrical, `v3.5` `gemini-3.5-flash-lite`), `0.0429` (Structural); mean over 6 exported tasks `0.0440` (`0.0091` over all 29, 23 unrun = 0); dev cost `$0`; median `10.8 min/task`; **Stage 2 `gemini-4-neon` projection: `$7.58/task` at 85% cache / 120K output, range `$5.81–$18.82` (Section 3)**.
+- **Repository:** https://github.com/upendrathings/ple-agent-harness (Apache-2.0).
+- **Harness code commit:** `738f3dd7447f4ec328b23715d631cdace960d689`.
+- **Declared Stage 2 model:** `google-cloud/gemini-4-neon`.
+- **Evidence:** 20 recorded early dev runs; six exported Flash-Lite outputs (mean 0.0440; 0.0091 across all 29). A separate local MCP run and offline regressions through v3.13 supplement, but do not replace, that historical evidence. No live Neon score.
 
-> **TL;DR:** PLE's `G = 0` hard-gate cliff zeroes deliverables on one schema, packaging, or formula error—even `pi-opus` (`0.491` mean) scored `0.0` on 4 dev tasks. Across 20 live dev runs (`v2 → v3.5`) and hardening through `v3.9`, `ple-plan-verify-v3` pairs **zero-token deterministic gates** (IFC schema/representation, ZIP/XLSX completeness, formula errors, post-fix re-checks) with **1.8M-char cache preservation** (projected **2.7×** `gemini-4-neon` cost cut, `$20.40 → $7.58/task`), plus `v3.7–v3.9` fault tolerance and dynamic MCP tool projection.
+## 1. Insight and empirical failure analysis
 
----
+Our hypothesis is that improving engineering reasoning alone is insufficient: models must also deliver verifiable, complete artifacts. On code-graded PLE tasks, a hard-constraint failure eliminates the normalized objective component (`s = 0.4p + 0.6GO'`, `G=0` if a hard constraint fails). A gate failure need not always force the entire score to zero. Even strong baselines have zero-scoring tasks; we do not assert their causes without examining their artifacts.
 
-## 1. Insight & Empirical Failure Analysis (25 pts)
+The dev ledger identifies five separable failure modes:
 
-PLE scores tasks under a steep **hard-gate cliff**: `s = 0.4 * p + 0.6 * G * O'`, where `p` is constraint satisfaction, `O'` is normalized objective, and `G = 1` **iff every hard constraint passes**. One IFC schema violation, 0-byte zip member, header-only sheet, or broken formula zeroes `G`. Even `pi-opus` (`0.491` mean, 29 dev tasks) scored **0.0** on `foundation-strategy`, `solar-witness-test-package`, `data-hall-mep-routing`, and `data-hall-mep-routing-offset`.
+1. **Representation and geometry.** Early IFCs failed extraction or had 31,375 MEP clashes; v3 reduced clashes to 26,796 on the same task/model. A later fix removed a required `IfcProject.Name`, and strict EXPRESS validation found 130 representation mismatches in a v3.5 MEP result. This motivates verification after the last edit, not only before it.
+2. **Packaging and workbook integrity.** The v3.2 foundation archive included two zero-byte members despite successful JSON parsing. In v3.3 conveyance study, nine of eleven sheets were header-only and an LLM reviewer inspected empty rows yet returned PASS. Deterministic archive and sheet checks address that failure directly.
+3. **Requirement coverage.** Frame-extension's register recalled only 8% of hard requirements; the roof-deck register reached 18.5%. Counts are useful advisory signals, not substitutes for checking all governing clauses.
+4. **Grounding and engineering correctness.** Invented catalogue IDs and unsupported component combinations invalidated analysis despite syntactically usable outputs. A deterministic format checker cannot establish engineering feasibility; reviewers must execute the deliverable using its actual CLI, then validate results against requirements.
+5. **World-app coverage.** On emergency-spillway-check, a separate v3.9 Flint run produced a memo in 31 calls but missed decision-critical findings, including discharge rights, the specified outflow, freeboard noncompliance and signature block (8/15 criteria, 8/37 weighted points, local judge). This motivates read-after-write checks of actual application effects and explicit response coverage rather than extending file heuristics to every task.
 
-Across **20 live dev runs (`v2 → v3.5`, 15 completed graded)** in all 4 disciplines, **model-capability limits** (physics/catalogue synthesis on Flash-Lite) separated from **harness-preventable `G = 0` cliffs**. Five failure classes dominated (Figure 3):
+**Fixed-artifact replay (Figure 3).** Independently replaying v3.9 and v3.12 diagnostics on all six exported files produced blocking diagnostic types on the same two old outputs: overlap/schema errors in the site IFC and zero-byte foundation archive members. The three nonzero-scoring outputs had no hard diagnostic types in either version. The remaining zero-scoring MEP artifact is a Python script: it compiles, but runtime geometry was not executed in this replay. All status/hygiene subprocesses completed; v3.12 took 0.32–2.45 seconds per artifact in this local environment. This illustrates where gates help and where they cannot establish correctness. It is not new grading or a measured score lift.
 
-1. **IFC Schema, Representation & Geometry (7 runs + 2 starter zeros):** `v2` runs failed extraction (`no_body` from non-entity STEP integers; stub IFCs) or produced **31,375** MEP hard clashes. `v3` geometry checks lifted `data-center-site-model` to `1_schema=PASS` (7 buildings) and cut MEP clashes to **26,796**. In `v3.3`, a post-review fix wrote `IfcProject.Name = None` *after* review (`gate_0=FAIL`). In `v3.5`, strict `express_rules=True` still caught **130** `IfcBlock`/`SweptSolid` representation mismatches. **`v3.6` closed both gaps** via `IFC REPRESENTATION ERROR` and `IFC EMPTY GEOMETRY ERROR`.
-2. **Archive, Workbook & Formula Integrity (4 runs + 1 starter zero):** `foundation-strategy` (`v3.1`) scored 0% parse on an unclosed fenced JSON block; `v3.2` fixed JSON and cut input tokens **3.6×**, yet failed on two **0-byte** members inside `submission.zip`. On `mv-conveyance-study`, `v3.3` regressed to `0.0` when **9/11 sheets** in `conveyance_study.xlsx` were header-only; blocking header-only sheets (`v3.4/v3.5`) raised it to **`0.0968`** (+22.4% vs `v3.1` `0.0791`). `v3.6` adds `FORMULA ERROR` scanning (e.g. `#REF!`, `#DIV/0!`) across `.xlsx` and `.csv/.tsv`.
-3. **Sparse Constraint Registers & B8 Forfeits (4 scored runs):** On `frame-extension-method` (`0.1243`), an **8% recall** `constraint_register.csv` caused B8 forfeits (hard requirements lost when the constraint register omits them) across all 31 items. `roof-deck-design` (`0.0429`) reached 18.5% recall; `v3.5` `mv-conveyance-study` (`0.0968`) grew filed rows from 1 to **20 rows (0 wrong, 100% precision)**.
-4. **Non-Catalogue Component IDs (2 scored runs):** `frame-extension-method` invented `PS-1`/`POS-1`; `roof-deck-design` emitted unrecognised combinations (`SCREW`, `36/3`).
-5. **Stage 2 Scaling Traps (Audit):** Auditing `v3.4` uncovered a `600K`-char compaction threshold that busted Gemini 4 prompt caches at 14% of its 1M window, plus a `75`-step work cap that would halt frontier runs early.
+![Dev evidence and replay](../figures/fig3_dev_evidence_v313.png)
+*Figure 3: Historical manifest rewards and the fixed-artifact diagnostic comparison.*
 
-![Empirical Failure Taxonomy](fig3_dev_failure_breakdown.png)
-*Figure 3: Observed `G = 0` failure frequencies across 15 completed graded dev runs (20 total in `runs/ledger.md`) plus `pi-opus` starter zeros, mapped to the deterministic gates added in `v3 → v3.6`.*
+## 2. Engineering reasoning and system architecture
 
----
+The seven-stage loop (Figure 1) uses model reasoning for engineering judgment while retaining deterministic evidence for issues that can be verified without more LLM reasoning:
 
-## 2. Engineering Reasoning & System Architecture (25 pts)
+1. **Recon (zero model calls):** discover deliverable hints, validators, task tool catalogues and SHA-256 baseline hashes; unchanged stubs do not count.
+2. **Plan (≤25 steps):** map exact paths, governing documents, catalogue IDs, hard constraints and verification strategy.
+3. **Work (≤220 steps):** deliver an initial complete version early; use targeted file edits, eight-way read-only concurrency and a 600-second solver timeout. Serialize writes.
+4. **Hygiene (zero LLM tokens):** check archives/CRC, empty files, header-only sheets, formula errors, structured text and IFC schema/representation/geometry. Check an optional executable constraint contract if provided. Detecting an invalid output is not the same as solving the engineering problem.
+5. **Independent review (≤35 steps):** use a fresh context; inspect original task and files before worker claims. Audit catalogue grounding, contract completeness and actual MCP effects. Explicit questions, thresholds and sign-off elements must be checked.
+6. **Targeted repair (≤2 rounds, ≤60 steps per round):** repair findings, regenerate packages and rerun checks.
+7. **Post-fix recheck:** repeat the gate after the final fix and allow one further deterministic-triggered repair when resources remain.
 
-**Core Thesis:** *LLM reviewers cannot reliably verify binary, structural, or schema integrity—one printed empty workbook rows and still emitted `PASS`. Zero-token deterministic gates must verify every handoff, including after the final fix pass.*
+**Hardening through v3.12.** Preserve verbatim provider tool-call metadata; retry transient transport and malformed responses; recover context limits; bound stream idle and wall time. Large MCP catalogues use TF-IDF ranking to bind the top 30 tools, with on-demand binding capped at 40. Append new bindings at the tail to preserve stable tool prefixes where possible. Isolate hygiene per file and preserve partial findings; root scanning is filtered against the recon baseline. Use a baseline file instead of a large argument to avoid Linux argument-length failures. Large metric UTM coordinates make scale warnings advisory; genuine footprint overlap remains blocking, including touching vertical extents according to observed grader behavior. We rejected brittle regex-based requirement coverage hard gates.
 
-`ple-plan-verify-v3` (`v3.9`) runs a 7-stage loop (Figure 1):
+**v3.13: verification survives clipping.** The solver previously clipped long status reports before hard-error classification. A formula error, archive corruption or compile failure in the omitted middle could disappear, suppressing a repair. The new status helper classifies raw text first and carries forward omitted detected classes and missing-path signals in a bounded summary. A regression demonstrates each failure with ordinary head/tail clipping, then verifies that the candidate preserves it, without newly blocking advisory text or passing contract stdout. No additional model calls.
 
-1. **Recon (no model call):** SHA-256 baseline hashing (blocks unchanged stubs), validator auto-discovery, and **native MCP registration** when tools `≤ 40` (12/29 world-app tasks).
-2. **Plan (≤25 steps):** Deliverable checklist, catalogue-ID map, governing clauses, solver plan.
-3. **Work (≤220 steps):** Targeted `edit_file` patching, parallel read-only calls (`MAX_INFLIGHT = 8`), `600 s` solver timeout, `DeliveryWatch` pacing (first draft by 28%/50% budget).
-4. **Deterministic Hygiene Gate (0 LLM tokens):** Inspects modified/archived deliverables before review; blocking tokens (`DET_ERROR_TOKENS`) forbid `PASS` and trigger repair:
-   - **Selective IFC EXPRESS & Representation Gate (`v3.4 + v3.6`):** Full `ifcopenshell.validate(..., express_rules=True)` flags even valid references, so `v3.6` enforces high-signal checks: non-empty `IfcProject.Name`, basic `ifcopenshell.validate`, unit-scale and building-overlap checks, **`IFC REPRESENTATION ERROR`** (each `IfcShapeRepresentation`'s `RepresentationType` must match its `Items`, e.g. `IfcBlock` requires `CSG`; plus non-entity items), and **`IFC EMPTY GEOMETRY ERROR`** (0-geometry stubs).
-   - **ZIP / XLSX / Formula Gate (`v3.2–v3.6`):** Rejects 0-byte/corrupt files, stale un-zipped edits, header-only multi-sheet workbooks, **`FORMULA ERROR`** (e.g. `#REF!`, `#DIV/0!` in formulas, cached values, CSV/TSV), and warns on missing live formulas or `<10`-row sparse registers.
-   - **Structured Text Gate:** Validates fenced JSON/YAML blocks and standalone JSON/CSV files.
-5. **Independent Review (≤35 steps):** Fresh verifier prompt audits deliverables plus the hygiene report; outputs `PASS`, `FAIL`, or `REVIEW_ERROR`.
-6. **Targeted Fix (≤2 rounds, ≤60 steps/round):** Patches findings via `edit_file` and re-archives `submission.zip`.
-7. **Mandatory Post-Fix Hygiene Re-Check (0 LLM tokens):** Re-runs the full gate *after* the final fix pass, logging post-fix regressions and repairing only if fix budget remains.
+![System architecture](../figures/fig1_architecture_v313.png)
+*Figure 1: Budgeted execution, independent verification and post-fix hardening.*
 
-**Stage 2 Hardening (`v3.7–v3.9`):**
-- **Fault tolerance (`v3.7`):** stream deadline, HTTP-date `Retry-After`, retries on empty/malformed responses, multi-stage context-length recovery, strict tool-call validation, identical-call loop breaker.
-- **Long runs (`v3.8`):** OOM (exit 137) hint in shell results, `STREAM_IDLE_TIMEOUT = 900 s` for long thinking, verbatim `thought_signature`/`extra_content`/`provider_specific_fields` kept per tool call, proactive compaction when API `prompt_tokens` reach 820K, and deterministic execution of an optional worker-written `/tmp/ple_verify_all.py` contract script.
-- **MCP and review (`v3.9`):** for MCP servers with >40 tools, TF-IDF picks the top 30 task-relevant tools for native binding; `mcp_bind_tools` binds others on demand (cap 40, LRU eviction); the reviewer treats the worker's summary as untrusted and audits whether `/tmp/ple_verify_all.py` covers the prompt's hard constraints.
+## 3. Efficiency, caching and Stage 2 model choice
 
-**Version Ablations & Tests (`v2 → v3.9`):** `v2 → v3` lifted DCSM (`data-center-site-model`) from `EXTRACTION_FAILED` to `1_schema=PASS` and cut MEP clashes `31,375 → 26,796`; `v3.1 → v3.2` cut `foundation-strategy` tokens **3.6×**; `v3.3 → v3.5` recovered `mv-conveyance-study` from `0.0000` to **`0.0968`** (+22.4% vs `v3.1`, **89.6%** cache); `v3.5 → v3.6` offline tests catch all **130** `IfcBlock`/`SweptSolid` mismatches on the real `v3.5` MEP IFC, non-entity items on `v2` DCSM, stub IFCs, and `#REF!/#DIV/0!` cells, with **0 false positives** on the reference artifacts. `v3.7` fault injection passed **18/18**; the `v3.9` test projects a **141-tool** MCP server to the top **30** tools natively (bind cap **40**).
+**Measured historical accounting:** six exported ATIF trajectories contain 22.28M input tokens, 18.83M cached and 286.8K output: an 84.49% token-weighted cache fraction. Individual phase usage is unavailable in these exports; trajectory steps are not model-call counts. On the same foundation task/model, v3.1 → v3.2 reduced input from 3.09M to 0.86M (3.6×) but still failed on archive integrity. Efficiency without usable outputs is not the objective.
 
-**Why This Transfers to Gemini 4 Neon:** Frontier models solve far more physics (`agy + Neon`: `0.507` on 56 hidden tasks) yet still hit hard-gate zeros (`pi-opus`: 4 dev zeros). `v3.9` lifts artificial limits (`75`-step, `600K` compaction, `120 s` shell) while guarding Neon with zero-token gates.
+Stage 2 evaluates a score/cost frontier. Neon has locked pricing of $3/M input, $15/M output and $0.15/M cached input. For a hypothetical 10M input/120K output profile:
 
-![System Architecture](fig1_architecture.png)
-*Figure 1: Seven-stage `ple-plan-verify-v3` (`v3.9`) loop with zero-token hygiene gates before review and after the final fix pass, and 1.8M-char cache-preserving context.*
+- At 85% cache: $5.78 input + $1.80 output = **$7.58** per task.
+- At 40% cache: $18.60 input + $1.80 output = **$20.40** (2.7×).
+- Across historical observed cache extremes 60.3%–91.2% and 120K–400K output: **$5.81–$18.82**. Thinking output is billed at output rates; these are projections, not actual Neon invoices.
 
----
+Compaction uses 1.8M characters or 820K API input tokens initially; v3.12 raises the next threshold (+250K characters/+100K tokens, capped at 950K tokens) to avoid repeatedly compacting long runs. Separate Plan, Work and Review contexts incur cold starts. MCP projection reduces native tool exposure (141→30 in an offline test); the token saving and live provider cache impact are not yet measured.
 
-## 3. Efficiency, Caching & Stage 2 Pareto Scaling (20 pts)
+Published baseline scores favor Gemini 4 Neon (0.507 with agy) over Claude Opus 5.5 (0.483 with Claude Code) and the hypothetical identical token mix is 25% cheaper on Neon ($7.58 vs $10.10). Different baseline harnesses make this a model-selection rationale, **not** an empirical Pareto dominance claim for Plan-Verify. We choose Neon for its published performance and locked cost, with no assertion that this harness reproduces that benchmark.
 
-Stage 2 awards the **top 3 mean scores on the Pareto frontier** above `0.138` across **168 hidden runs** (6 h, 100M tokens, 2 CPUs, 4 GB RAM).
+![Cost and caching](../figures/fig2_cost_and_cache_v313.png)
+*Figure 2: Projected Neon cost sensitivity and observed historical Flash-Lite token accounting.*
 
-On `google-cloud/gemini-4-neon` (locked pricing: **$3.00/M** in, **$15.00/M** out, **$0.15/M** cached), cached input is **20× cheaper**. `v3.4`'s `600K`-char `compact()` busted prefix caches. Analytical Stage 2 profile (10M input):
-- **85% cached, 120K output (`v3.5–v3.9`):** `10M×(0.15×$3.00 + 0.85×$0.15) + 0.12M×$15.00 = $5.78 + $1.80 = $7.58/task`.
-- **Sensitivity:** dev cache rates were **60.3%–91.2%**, and Neon output (billed at $15/M, thinking included) is unmeasured. Across 60.3%–91.2% cache and 120K–400K output this profile gives **`$5.81–$18.82/task`**; at flint's 77.5% cache / 120K output: `$9.71`.
-- **40% cached, 120K output (cache-busted `v3.4`):** `10M×(0.60×$3.00 + 0.40×$0.15) + 0.12M×$15.00 = $18.60 + $1.80 = $20.40/task` (**2.7×** the $7.58 point, Figure 2A).
+## 4. Cross-model evidence, results and limitations
 
-Compaction uses two thresholds: `CONTEXT_CHARS` = **`1,800,000`** (~450K tokens of plain text) and API `prompt_tokens` ≥ **820K**, which also catches token-dense content; with `MAX_OUTPUT_TOKENS` = **`65,536`** and `TOOL_RESULT_CHARS` = `24,000`, each phase stays append-only. Plan, Work and Review use separate message lists, so each phase starts with a cold prefix (Figure 2B).
+| Task | Local model | Version | Reward | Calls | Cached % |
+|---|---|---:|---:|---:|---:|
+| frame-extension-method | Gemini 3.1 Flash-Lite | 3.3 | 0.1243 | 43 | 67.4 |
+| mv-conveyance-study | Gemini 3.5 Flash-Lite | 3.5 | 0.0968 | 87 | 89.6 |
+| roof-deck-design | Gemini 3.1 Flash-Lite | 3.3 | 0.0429 | 76 | 70.4 |
+| data-hall-mep-routing | Gemini 3.1 Flash-Lite | 3.5 | 0 | 98 | 72.5 |
+| data-center-site-model | Gemini 3.5 Flash-Lite | 3 | 0 | 189 | 89.7 |
+| foundation-strategy | Gemini 3.1 Flash-Lite | 3.2 | 0 | 52 | 69.3 |
 
-| Model (`model_api`) | Locked Price (In/Out/Cache) | Projected (85% cache) | Cache-Busted (40%) | Published PLE Score |
-|---|---|---:|---:|---|
-| **`google-cloud/gemini-4-neon`** | **$3.00 / $15.00 / $0.15** | **$7.58** | $20.40 | **0.507** (`agy`, Google baseline harness, 56 test) |
-| `google-cloud/claude-opus-5-5` | $4.00 / $20.00 / $0.20 | $10.10 | $27.20 | 0.483 (`claude-code`, 56 test) |
-| `google-cloud/gemini-4-carbon` | $4.00 / $20.00 / $0.20 | $10.10 | $27.20 | Unbenchmarked (no `xhigh`) |
-| `google-cloud/gemini-4-hydrogen` | $1.50 / $7.50 / $0.075 | $3.79 | $10.20 | Unbenchmarked |
-| `google-cloud/glm-5.2` | $1.40 / $4.40 / $0.14 | $3.82 | $9.49 | Unbenchmarked |
+The 0.0791→0.0968 conveyance gain changes both model and harness; it cannot isolate either effect. A separate v3.9 Flint free-model run on emergency-spillway-check used 77.5% cached input and scored 0.2162 under a **non-official GLM 5.3 local judge** after replay; not part of the six exported scores and not an official leaderboard measurement.
 
-`gemini-4-neon` Pareto-dominates `claude-opus-5-5` (25% cheaper, higher published score) and is 25% cheaper than `gemini-4-carbon` (unbenchmarked).
+**Portability:** provider-specific reasoning effort, Claude cache-control markers, fallbacks for rejected arguments, index-less streamed tool reconstruction and Gemini thought-signature preservation live behind a single `model_api` setting. A disabled-by-default dev-only bare mode is available for a future controlled same-model comparison; offline fake-model tests verify that its default path is unchanged. They do not measure generalization.
 
-![Pareto Cost & Cache Efficiency](fig2_score_vs_cost_pareto.png)
-*Figure 2: (A) Analytical Stage 2 per-task cost under locked Kaggle pricing (85% cache-preserved `v3.5–v3.9` vs 40% cache-busted `v3.4`); (B) Observed input tokens, prefix cache hit rates (60.3%–91.2%), and rewards across live `v2 → v3.5` dev runs.*
+## 5. Reproducibility and submission evidence
 
----
+`docs/ledger.md` records historical trial data; `artifacts/manifest.json` retains the original generated files and provenance. Six usable folders (23 absent) give a local mean of 0.0091 across all 29, before official regrading. No old results have been relabeled as v3.13 results.
 
-## 4. Cross-Model Generalizability, Results & Limitations (15 pts)
+The independent offline v3.12 regression suite (25 checks including 10b), four fake-model ablation checks, and new v3.13 clipping regression passed against this candidate. The latter reproduces a concrete lost-diagnostic bug and verifies the repair. The official `kit validate` and `kit artifacts` checks accept the candidate, with a warning because older artifacts predate it; full Docker build/smoke/MCP readiness and live Neon inference are not verified for v3.13. See `docs/offline_verification.md` and `docs/tests/` for exact procedures and limits. No model calls or grader calls were needed for the latest offline verification.
 
-| Task | Disc. | Model | Ver. | Reward | Raw Score | Wall (s) | Calls | Cache % | Outcome & Delta |
-|---|---|---|---|---:|---:|---:|---:|---:|---|
-| `frame-extension-method` | Civil | `gemini-3.1-flash-lite` | v3.3 | **0.1243** | 0.0259 | 1,239 | 43 | 67.4% | 4/14 hard + 5/15 soft; B8 forfeit (8% recall) |
-| `mv-conveyance-study` | Elec. | `gemini-3.5-flash-lite` | **v3.5** | **0.0968** | 0.0131 | 1,245 | 87 | **89.6%** | +22.4% vs v3.1 (`0.0791`), recovers v3.3 `0.0`; 20 reg. rows |
-| `roof-deck-design` | Struct. | `gemini-3.1-flash-lite` | v3.3 | **0.0429** | 0.0046 | 510 | 76 | 70.4% | 3/21 hard + 2 soft; unrecognised catalogue IDs |
-| `data-hall-mep-routing` | Mech. | `gemini-3.1-flash-lite` | **v3.5** | 0.0000 | 0.0000 | 577 | 98 | **72.5%** | `IfcBlock/SweptSolid` gated in **v3.6** |
-| `data-center-site-model` | Civil | `gemini-3.5-flash-lite` | v3 | 0.0000 | 0.0000 | 3,066 | 189 | **89.7%** | `1_schema=PASS`, 7 buildings (vs v2 `no_body`) |
-| `foundation-strategy` | Civil | `gemini-3.1-flash-lite` | v3.2 | 0.0000 | 0.0000 | 665 | 52 | 69.3% | **3.6×** fewer tokens vs v3.1; 0-byte zip blocked v3.3+ |
-
-**Cross-Model Evidence:** Gates are model-agnostic. We ran multiple models on identical tasks: `mv-conveyance-study` (`gemini-3.1-flash-lite` `v3.1` `0.0791` → `gemini-3.5-flash-lite` `v3.5` **`0.0968`**), `data-hall-mep-routing` (three Gemini models), and `data-center-site-model` (two).
-
-**Cross-Model Evidence (non-Google, MCP):** Live `v3.9` ran MCP task `emergency-spillway-check` on `recursive/flint-v1.1:free`: 31 calls, **77.5%** cached, memo produced. Replay-grading with judge `z-ai/glm-5.3:free` scored **0.2162** (8.0/37 weighted points, 8/15 criteria).
-
-**Provider Adapters in Code:** The client adapts per model: Claude gets explicit `cache_control` markers on the system and newest message (`_mark_cache`); reasoning effort defaults to `xhigh` for Gemini 4 Neon/Hydrogen/Helium, `max` for Claude/GLM, else `high`; an HTTP 400 naming `max_completion_tokens`, `reasoning_effort` or `stream_options` disables that parameter and retries; streamed tool calls missing `index` are reassembled by id/name; `thought_signature` is kept per tool call.
-
-**Honest Limitations:** (1) Local runs used free-tier models (mostly Flash-Lite); **0** live `gemini-4-neon` runs; `model_api` is set to it for Stage 2 (disclosed). (2) Only **6/29** dev tasks ran. (3) The `$5.81–$18.82/task` range is analytical, not a Neon invoice. (4) Gates added after `v3.5` were verified offline on real broken artifacts, not live reruns.
-
----
-
-## 5. Verification, Reproducibility & Artifacts (15 pts)
-
-Reproducible from `https://github.com/upendrathings/ple-agent-harness` (harness code commit `3fbaf1c1727696388ced3979d6f4bf914e339d46`, identical `harness.py` on `main`):
-- **Regression Suite:** `test_v31`–`test_v39` all pass, including `v3.7`'s 18/18 fault-injection tests.
-- **Kit & Sandbox Checks:** `kit validate entry` (**PASS**: `ple-plan-verify-v3, google-cloud/gemini-4-neon; egress none`); `kit artifacts entry` (**PASS**: 6/29 usable, `2.7 MiB` vs 512 MiB cap, 0 symlinks/LFS/secrets); `kit check --no-smoke --rebuild entry` (**PASS**: `111 MiB` in `20 s` vs 2 GiB / 30 min caps); prior live `kit check` on `devrun-entry` passed `listen`, `smoke`, and `mcp`. `REQUEST_TIMEOUT = 1700 s` stays inside the 30-min egress idle cutoff.
+The remaining empirical gap is a controlled full-harness vs. worker-only pair using the same task/model/budget and official code grader, followed by broader dev coverage. A single pair would be illustrative rather than proof of generalized lift. Our contribution is a tested reliability mechanism and clear failure analysis, not an unsupported claim of a hidden-set score.
