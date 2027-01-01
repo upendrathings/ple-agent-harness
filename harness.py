@@ -2,6 +2,9 @@
 
 Flow for each task:
 
+v3.13 adds: preserve detected hard-error types and missing-file signals when
+status text is clipped for reviewer context, with zero additional model calls.
+
 v3.12 adds: STATUS_SCRIPT inspects root-level
 deliverables (dead pass loop), PATH_RE case-insensitive and multi-dot names,
 UNIT SCALE WARNING demoted to advisory (false-positives on metric site models in
@@ -2267,7 +2270,7 @@ async def deliverable_status(session: Session, rc: Recon) -> str:
       + " " + " ".join(shlex.quote(x) for x in roots) + base_arg
   )
   res = await session.exec(cmd + " 2>&1", timeout_sec=120)
-  return clip(str(res.get("output") or ""), 8000)
+  return _clip_diagnostics(str(res.get("output") or ""), 8000)
 
 
 async def delivery_report(session: Session, rc: Recon) -> tuple[str, list[str]]:
@@ -2297,7 +2300,7 @@ async def delivery_report(session: Session, rc: Recon) -> tuple[str, list[str]]:
   )
   try:
     res = await session.exec(cmd + " 2>&1", timeout_sec=180)
-    lines.append(clip(str(res.get("output") or "").strip(), 4000))
+    lines.append(_clip_diagnostics(str(res.get("output") or "").strip(), 4000))
   except Cancelled:
     raise
   except Exception as exc:
@@ -3171,6 +3174,18 @@ def det_error_hits(status: str) -> list[str]:
       scan_lines.append(ln)
   scanned = "\n".join(scan_lines)
   hits = [tok for tok in DET_ERROR_TOKENS if tok in scanned]
+  # Only this harness emits the compact marker after classifying untruncated
+  # diagnostic text. The contract pass-stdout exclusion above still applies.
+  for ln in scan_lines:
+    if ln.startswith("PLE_CLIPPED_DIAGNOSTICS: "):
+      try:
+        preserved = json.loads(ln.split(": ", 1)[1])
+      except ValueError:
+        continue
+      if isinstance(preserved, list):
+        for tok in DET_ERROR_TOKENS + ("CORRUPT ", "py_compile: FAIL"):
+          if tok in preserved and tok not in hits:
+            hits.append(tok)
   for ln in scan_lines:
     for rx, label in zip(DET_LINE_RES, ("CORRUPT ", "py_compile: FAIL")):
       if rx.search(ln) and label not in hits:
@@ -3180,6 +3195,26 @@ def det_error_hits(status: str) -> list[str]:
 
 def has_det_error(status: str) -> bool:
   return bool(det_error_hits(status))
+
+
+def _clip_diagnostics(text: str, limit: int) -> str:
+  """Keep gate decisions invariant when textual diagnostics are shortened."""
+  if len(text) <= limit:
+    return text
+  # Classify before clipping: a diagnostic can otherwise disappear from the
+  # middle of several thousand characters of file listings or advisory output.
+  report = clip(text, limit)
+  hits = det_error_hits(text)
+  clipped_hits = set(det_error_hits(report))
+  lost = [tok for tok in hits if tok not in clipped_hits]
+  if lost:
+    report += "\nPLE_CLIPPED_DIAGNOSTICS: " + json.dumps(lost)
+  # Preserve the missing-deliverable trigger even if its details were clipped.
+  if ("MISSING:" in text and "MISSING:" not in report):
+    report += "\nMISSING: one or more required-path diagnostics omitted by clipping; rerun status for details"
+  if "no deliverable files found" in text and "no deliverable files found" not in report:
+    report += "\n(no deliverable files found yet)"
+  return report
 
 
 async def solve(session: Session) -> str:

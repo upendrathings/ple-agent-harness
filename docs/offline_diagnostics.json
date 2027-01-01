@@ -1,0 +1,143 @@
+{
+  "scope": "Exported dev deliverables only; not scored; no model calls",
+  "trajectory_totals": {
+    "total_prompt_tokens": 22284053,
+    "total_completion_tokens": 286825,
+    "total_cached_tokens": 18826724,
+    "total_steps": 591
+  },
+  "tasks": {
+    "data-center-site-model": {
+      "candidate": {
+        "elapsed_seconds": 2.446,
+        "status_exit": 0,
+        "hygiene_exit": 0,
+        "blocking_diagnostics": [
+          "IFC VALIDATE ERROR:",
+          "IFC OVERLAP WARNING:",
+          "IFC EXPRESS ERROR:"
+        ]
+      },
+      "baseline": {
+        "elapsed_seconds": 1.566,
+        "status_exit": 0,
+        "hygiene_exit": 0,
+        "blocking_diagnostics": [
+          "IFC VALIDATE ERROR:",
+          "IFC OVERLAP WARNING:",
+          "IFC EXPRESS ERROR:"
+        ]
+      },
+      "trajectory_metrics": {
+        "total_prompt_tokens": 11539999,
+        "total_completion_tokens": 181035,
+        "total_cached_tokens": 10357005,
+        "total_steps": 190
+      }
+    },
+    "data-hall-mep-routing": {
+      "candidate": {
+        "elapsed_seconds": 0.315,
+        "status_exit": 0,
+        "hygiene_exit": 0,
+        "blocking_diagnostics": []
+      },
+      "baseline": {
+        "elapsed_seconds": 0.217,
+        "status_exit": 0,
+        "hygiene_exit": 0,
+        "blocking_diagnostics": []
+      },
+      "trajectory_metrics": {
+        "total_prompt_tokens": 2160446,
+        "total_completion_tokens": 31110,
+        "total_cached_tokens": 1565253,
+        "total_steps": 120
+      }
+    },
+    "foundation-strategy": {
+      "candidate": {
+        "elapsed_seconds": 1.049,
+        "status_exit": 0,
+        "hygiene_exit": 0,
+        "blocking_diagnostics": [
+          "ZERO-BYTE FILE ERROR:"
+        ]
+      },
+      "baseline": {
+        "elapsed_seconds": 0.772,
+        "status_exit": 0,
+        "hygiene_exit": 0,
+        "blocking_diagnostics": [
+          "ZERO-BYTE FILE ERROR:"
+        ]
+      },
+      "trajectory_metrics": {
+        "total_prompt_tokens": 861628,
+        "total_completion_tokens": 9654,
+        "total_cached_tokens": 597051,
+        "total_steps": 53
+      }
+    },
+    "frame-extension-method": {
+      "candidate": {
+        "elapsed_seconds": 0.576,
+        "status_exit": 0,
+        "hygiene_exit": 0,
+        "blocking_diagnostics": []
+      },
+      "baseline": {
+        "elapsed_seconds": 0.336,
+        "status_exit": 0,
+        "hygiene_exit": 0,
+        "blocking_diagnostics": []
+      },
+      "trajectory_metrics": {
+        "total_prompt_tokens": 1006734,
+        "total_completion_tokens": 8521,
+        "total_cached_tokens": 678771,
+        "total_steps": 44
+      }
+    },
+    "mv-conveyance-study": {
+      "candidate": {
+        "elapsed_seconds": 1.095,
+        "status_exit": 0,
+        "hygiene_exit": 0,
+        "blocking_diagnostics": []
+      },
+      "baseline": {
+        "elapsed_seconds": 0.945,
+        "status_exit": 0,
+        "hygiene_exit": 0,
+        "blocking_diagnostics": []
+      },
+      "trajectory_metrics": {
+        "total_prompt_tokens": 4689093,
+        "total_completion_tokens": 37634,
+        "total_cached_tokens": 4203072,
+        "total_steps": 107
+      }
+    },
+    "roof-deck-design": {
+      "candidate": {
+        "elapsed_seconds": 0.819,
+        "status_exit": 0,
+        "hygiene_exit": 0,
+        "blocking_diagnostics": []
+      },
+      "baseline": {
+        "elapsed_seconds": 0.644,
+        "status_exit": 0,
+        "hygiene_exit": 0,
+        "blocking_diagnostics": []
+      },
+      "trajectory_metrics": {
+        "total_prompt_tokens": 2026153,
+        "total_completion_tokens": 18871,
+        "total_cached_tokens": 1425572,
+        "total_steps": 77
+      }
+    }
+  }
+}

@@ -1,56 +1,54 @@
-# ple-plan-verify-v1
+# PLE Plan-Verify v3.13
 
-Original harness for **Google - Agent Harness on Physical-Engineering's Last Exam**.
-Declared model: `google-cloud/gemini-4-neon` (Stage 2 price $3 / $15 / $0.15 per M input / output / cached tokens, versus $4 / $20 / $0.20 for Claude Opus 5.5).
-
-## Files
-
-| File | Purpose |
-|---|---|
-| `submission.yaml` | Model, install and serve commands, tuning env |
-| `serve.py` | Starts the WebSocket server on `$PORT` |
-| `protocol.py` | Serve protocol v1: task message, multiplexed `exec` / `read_file` / `write_file` / `http` (max 8 in flight), `log`, `usage`, `done`, and `cancel` handling that still sends `done` |
-| `harness.py` | Recon, plan, execute, verify/fix loop, model client, MCP client, budgets |
+An autonomous, model-agnostic harness for Google's Physical-Engineering's Last Exam competition. The submitted model configuration is `google-cloud/gemini-4-neon`. The v3.13 candidate builds on v3.12 gate hardening, retaining an evidence-preserving diagnostic summary when long status outputs are shortened.
 
 ## Architecture
 
-1. **Recon (no model call).** Indexes the project folder (path + size, capped), lists installed CLI tools and Python libraries, extracts likely deliverable names from the instruction, and connects to the task's MCP servers. The MCP catalogue is compacted to one line per tool (name, argument names, short description) instead of the raw ~500 KB listing; full schemas are fetched on demand with `mcp_describe`.
-2. **Plan (read-only, ~8 % of the time limit).** Produces deliverables with exact paths and formats, governing vs superseded documents, hard constraints and gates, method, a deterministic checker idea, and risks.
-3. **Execute.** Worker with `shell`, `read_file`, `write_file`, `view_image` (images are attached as image parts), `deliverable_status`, `mcp_call`. Prompted to write a complete first version of every deliverable early and improve it in place, to compute with Python/NumPy/SciPy/SymPy, and to satisfy hard constraints before optimising (a failed hard constraint caps constraint/objective items at 0.4).
-4. **Verify / fix (up to 2 rounds, last ~22 % of time).** Deterministic status check (deliverable exists, non-empty, zip/office archive intact, `py_compile`, PDF/IFC header) plus an independent read-only reviewer that replies `PASS` or a list of gaps. Gaps, and any missing deliverable, go back to the worker.
+1. **Recon:** discover the workspace, validators, tool catalogues and baseline hashes; unchanged stubs are not evidence of completion.
+2. **Plan:** read-only constraint and deliverable mapping, grounding IDs in source specifications.
+3. **Work:** prioritize complete early delivery, deterministic calculations, bounded concurrency and targeted edits.
+4. **Check:** run format, archive, spreadsheet, IFC and optional contract diagnostics; unit-scale hints are advisory, not automatic failure.
+5. **Review:** an independent context checks the prompt, raw outputs, actual application side effects and contract coverage.
+6. **Fix:** make bounded repairs, repack outputs and verify again; a final deterministic repair is allowed after the second fix round if resources permit.
+7. **Finish:** retain the most recent deliverable; surface diagnostic regressions in logs.
 
-Cost and budget controls:
+Long-context controls preserve the 1.8M-character and 820K-token thresholds with hysteresis (+250K chars/+100K tokens, 950K token ceiling). Dynamic MCP projection initially binds 30 relevant tools for large catalogues (40 native cap), appending new bindings to preserve the prefix when possible. Timeout-isolated hygiene workers report partial findings; v3.13 preserves hard-error classes and missing-path signals when the status text is clipped. These are engineering controls, not proof of a score lift on unseen tasks.
 
-- Streamed Chat Completions through `MODEL_BASE_URL` / `MODEL_API_KEY` / `MODEL_NAME`; retries with backoff on 429/5xx/dropped or unfinished streams; falls back from `max_completion_tokens` to `max_tokens` and drops `reasoning_effort` if the endpoint rejects it.
-- Claude prompt caching marked explicitly (system prompt + newest message). Gemini caches prefixes automatically.
-- Old tool results are compacted and old images dropped when the conversation passes `PLE_CONTEXT_CHARS` (default 600k chars), and again if the endpoint reports a full context.
-- Token usage is reported per call and tracked against the 100M per-task cap; new review/fix rounds stop at 80 % (`PLE_TOKEN_SOFT_SHARE`).
-- Phase deadlines are fractions of `limits.agent_timeout_sec`; each phase is told to wrap up before its deadline, and a cancel still ends in `done`.
-- Reasoning effort defaults to the model's highest level (`xhigh` for Gemini 4 Neon); override with `PLE_REASONING_EFFORT`.
+## Entry files
 
-## Local checks
+- `submission.yaml`: sponsored model, pinned dependencies, install and serve commands.
+- `serve.py`, `protocol.py`, `harness.py`: runtime; no dependency on the dev artifacts.
+- `artifacts/`: historical, exported dev outputs and provenance; never read by the runtime.
+- `docs/ledger.md`: experimental run ledger; local judge results are distinguished from official scoring.
+- `docs/tests/`: offline tests and diagnostic replay; not used in competition runtime.
+- `docs/writeup/`: Kaggle writeup and evidence; the three figures are in `docs/figures/`.
 
-```bash
-cd ../src/ple
-uv run python -m kit validate ../../entry
-uv run python -m kit check ../../entry --cancel-test
-```
+## Reproduce checks
 
-## Dev runs
-
-Real dev runs need Docker, Harbor 0.20.0, the gated Hugging Face dev set (`HF_TOKEN`), and a model endpoint.
-
-Sponsored model through a local proxy (needs a Google Cloud project with Vertex AI):
+From a clone of Google's official [PLE repository](https://github.com/google-research/ple):
 
 ```bash
-export VERTEXAI_PROJECT=<project> MODEL_PROXY_KEY=$(openssl rand -hex 24)
-kit/model_proxy/start.sh &
-export MODEL_PROXY_URL=http://localhost:4000
-uv run python eval/run.py ../../entry
+uv run python -m kit validate /path/to/ple-agent-harness
+uv run python -m kit artifacts /path/to/ple-agent-harness
+uv run python -m kit check /path/to/ple-agent-harness --cancel-test
 ```
 
-Own API key (local only): change `model_api` in `submission.yaml` to e.g. `gemini/<model>`, `openai/<model>` or `anthropic/<model>`, put the key in an env file outside the repo, and pass `--env-file`. Before committing the submission, set `model_api` back to the sponsored model and document in the writeup which model produced the dev artifacts.
+The last command needs Docker and a correctly configured local model connection. Do not confuse `--no-smoke` with a full readiness test. A local model connection may incur charges; use credentials outside the repository and obtain budget approval. The sponsored model is selected for the competition only; no secret is included in the entry.
 
-## License
+Offline regression tests (no model calls), from this repository:
 
-Apache-2.0.
+```bash
+python -m pip install -r requirements.txt
+HARNESS_DIR="$PWD" python docs/tests/test_v312_harness.py
+HARNESS_DIR="$PWD" python docs/tests/test_v312_ablation.py
+python docs/tests/test_v313_diagnostics.py
+# Optional offline artifact diagnostics; no model calls or graders:
+python -m pip install openpyxl ifcopenshell
+python docs/tests/offline_artifact_audit.py
+```
+
+### What is and is not measured
+
+Current exported artifacts span six of the 29 dev tasks, from v3 through v3.5 using Gemini Flash-Lite; the local manifest mean is 0.0440 over those six (0.0091 over all 29). The other 23 have no exported outputs. Their original manifest is retained unmodified. There is no live measured v3.13/Neon score. The `PLE_ABLATION=bare` switch exists only for controlled local experiments and is absent from `submission.yaml`. See the writeup for the limitations of the recorded non-Google run and offline tests.
+
+License: Apache-2.0.
