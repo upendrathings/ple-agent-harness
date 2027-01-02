@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """v3.12 regression suite (gate false-positive fixes + advisory reviewer coverage instruction). Zero model API calls.
 
-Set HARNESS_DIR to the entry directory under test (default: the v3.12 worktree).
+Set HARNESS_DIR to the entry directory under test (default: this checkout).
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-ENTRY_DIR = Path(os.environ.get("HARNESS_DIR", "/workspace/kaggle-agent-harness/v312-work/wt"))
+ENTRY_DIR = Path(os.environ.get("HARNESS_DIR", str(Path(__file__).resolve().parents[2])))
 sys.path.insert(0, str(ENTRY_DIR))
 import harness as H  # noqa: E402
 
@@ -101,7 +101,7 @@ def test_4_overlap_z() -> None:
   assert not any("IFC OVERLAP WARNING:" in x for x in stacked), stacked
   same = _diags(_site_ifc(0, 5, 0, 5, utm=False))
   assert any("IFC OVERLAP WARNING:" in x for x in same), same
-  bad = "/workspace/kaggle-agent-harness/runs/live-v3-dcsm-g35fl/artifacts/data-center-site-model/files/app/files/frontier__DCBim__p6_002/submission/model.ifc"
+  bad = str(ENTRY_DIR) + "/artifacts/data-center-site-model/files/app/files/frontier__DCBim__p6_002/submission/model.ifc"
   if os.path.exists(bad):
     d = check_ifc(bad, os.path.getsize(bad))[1]
     assert any("IFC OVERLAP WARNING:" in x and "DH_P1" in x and "RET" in x for x in d), d
@@ -279,7 +279,7 @@ async def test_10b_deliverable_status_passes_baseline() -> None:
     rc.baseline = await H.snapshot(s, rc.hints)
     rc.baseline_ok = True
     assert rc.baseline, rc.baseline
-    bpath = str(Path(td, "..", "baseline_10b.json"))
+    bpath = str(Path(td, ".baseline_10b.json"))
     Path(bpath).write_text(json.dumps({p: i.get("h") for p, i in rc.baseline.items()}))
     rc.baseline_path = bpath
     st = await H.deliverable_status(s, rc)

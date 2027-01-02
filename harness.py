@@ -2,6 +2,15 @@
 
 Flow for each task:
 
+v3.18 adds constrained block displacement and interval coverage solvers.
+v3.17 checks partial overlaps between world-aligned single blocks.
+
+v3.16 compares complete inventories across observed generator revisions and
+checks world corners of simple IFC block bodies for coincidences.
+
+v3.15 adds a bounded quantity reconciliation, explicit checks on requested
+archive contents and guidance for tasks that disable external validation.
+
 v3.14 adds: replay an explicitly requested self-contained IFC generator on a
 fresh output path, inspect its element inventory and check strict schema rules.
 Restrict hygiene checks to changed files and prioritize hard findings.
@@ -181,7 +190,7 @@ Operating rules:
 - Deliver early. Write a complete first version of every deliverable as soon as you understand the task (roughly within the first quarter of your effort), then improve it in place. A run that ends with no deliverable scores zero; an imperfect early deliverable earns partial credit. A shipped stub, placeholder or unchanged template does not count as a deliverable.
 - Do the engineering with code, not mental arithmetic. Write Python (numpy, scipy, sympy, pandas are usually available) for every calculation, and print intermediate values with units. Re-derive critical numbers a second way when feasible.
 - Hard constraints first. Safety, code and feasibility constraints are gates: on constraint/objective tasks any failed hard constraint caps the score (s = 0.4*p + 0.6*G*O'). Satisfy every hard constraint with margin before optimising cost or other objectives. Optionally write a standalone, fast Python verification script at /tmp/ple_verify_all.py (outside the deliverable workspace so it never pollutes deliverables) asserting the prompt's hard numerical, unit, tolerance, conservation-law, and schema constraints against the output files on disk (exit 0 on pass, non-zero with clear error lines on failure); the harness executes it automatically in deterministic hygiene gates.
-- Task-provided validators and oracles: if the workspace ships a validator, verifier, or oracle client script, you MUST inspect and run it against your final deliverable and resolve every failure it reports before finishing.
+- Use the task's working local validators. Follow the brief if it says the external verifier or oracle is unavailable. In that case check the stated requirements independently from the issued documents. Do not try to reach unavailable services or infer a score.
 - Watch for superseded or cancelled documents, addenda, revisions and documents written for a different project or structure; identify the governing revision explicitly.
 - Respect deliverable contracts exactly (required file names inside zips, exact JSON/YAML keys and unit suffixes like _in/_mm/_usd, CSV/XLSX column headers, live spreadsheet formulas when requested, IFC entity classes, PredefinedType and ObjectType values, property-set names, spreadsheet sheet names, document headings). Search the project files and task statement for the contract before guessing; if a contract detail is genuinely missing, follow the closest stated example and standard practice.
 - Applications: when MCP application tools are listed, call them directly as tools (or via mcp_call) rather than raw REST/HTTP calls to the same apps, especially if a REST call returns 401, 403 or Unauthenticated. Look for app credentials in project docs only if the MCP tools cannot do the action. Required app side effects are graded too.
@@ -199,7 +208,7 @@ Your plan (plain text, under ~900 words) must state:
 1. Deliverables: every required output file with its exact path, format, template and naming, and any side effects required in applications (case tracking, email, document store).
 2. Governing sources: which documents govern, and which are superseded, cancelled or irrelevant.
 3. Requirements and hard constraints: the explicit acceptance criteria, safety/code limits, and gates that zero the score.
-4. Method: the calculation or review procedure, tools/libraries to use, and how to check the result deterministically (including any task-provided validator, verifier, or oracle script discovered in the workspace, plus an optional /tmp/ple_verify_all.py constraint-contract script).
+4. Method: the calculation or review procedure, tools/libraries to use, and how to check the result deterministically (including available task-provided validators that the brief permits, plus an optional /tmp/ple_verify_all.py constraint-contract script).
 5. Risks: likely failure modes for this task and how to avoid them.
 6. Early-delivery target: what a complete first version contains."""
 
@@ -219,7 +228,7 @@ Check against the task instruction and the governing documents:
 Verify independently and by execution. Do not trust the worker's own checker or summary:
 0. Contract verification: if the deterministic status contains CONTRACT VERIFICATION ERROR (from /tmp/ple_verify_all.py), NEVER reply PASS; report the failing assertions as fix items.
 1. Deterministic deliverable diagnostics: ALWAYS inspect the deliverable_status output (including STEP/IFC integrity, ifcopenshell schema validation, UNIT SCALE WARNINGs, IFC OVERLAP WARNINGs, SYNTAX ERRORs in JSON/YAML/CSV/fenced Markdown blocks, SPREADSHEET WARNINGs, SPARSE REGISTER WARNINGs, archive integrity, py_compile, and hygiene warnings). NEVER reply PASS if any deterministic error, ZERO-BYTE FILE ERROR, CORRUPT FILE ERROR, HEADER-ONLY SHEET ERROR, FORMULA ERROR, IFC EXPRESS ERROR, IFC REPRESENTATION ERROR, IFC EMPTY GEOMETRY ERROR, SYNTAX ERROR, or IFC OVERLAP WARNING is present. A UNIT SCALE WARNING is a heuristic hint, not proof: check the actual coordinates and element sizes on the file (site models in metres placed in survey/UTM/state-plane coordinates legitimately have very large coordinates) and flag it only if the geometry is really mis-scaled.
-2. Task-provided validators / oracles: if the workspace ships a validator, verifier, or oracle client script, run it independently against the deliverable during review and confirm every check passes.
+2. Task-provided validators: independently run the checks the brief permits and the workspace provides. In a blind task, check the stated constraints directly. Skip unavailable or forbidden oracle clients.
 3. Anti-self-deception: NEVER trust a self-written checker's "0 errors", "0 clashes", or "PASS" printout without reading the checker script's code to confirm no checks are hardcoded, stubbed, skipped, or returning constant zeros. Always verify physical coordinate ranges, bounding boxes, and unit consistency directly on the generated deliverable file itself.
 4. Script deliverables: run the final revision with the exact CLI contract and inspect its generated product. Reconcile required, measured and claimed quantities by class and ID after the last edit. For IFC, use ifcopenshell.validate.validate(model, logger, express_rules=True), then separately check inventory, connectivity and clearances. A failed check command leaves that check unresolved. Report missing evidence rather than inferring success.
 5. Write your OWN verification script under /tmp, derived directly from the task's written constraints and from any contract, worked-example or template documents (e.g. under docs/ or templates/). Use it to test geometry/clash/schema rules (e.g. intersections over all relevant element pairs, including background elements), formula and numeric validity, and exact contract diffs against the example or template where applicable.
@@ -850,6 +859,57 @@ PATH_RE = re.compile(r"((?:\./)?/?(?:[\w.\-]+/)*(?!\.)[\w.\-]*[\w\-]\.(?:zip|doc
 DELIVER_WORDS = re.compile(r"deliver|output|write|save|submit|return|produce|named|file[d]? |create|issue", re.I)
 
 
+def archive_contract(instruction: str) -> dict:
+  """Accept explicit ZIP requirements only. Never guess from referenced inputs."""
+  archives = {os.path.basename(s) for s in PATH_RE.findall(instruction) if s.lower().endswith(".zip")}
+  if len(archives) != 1:
+    return {}
+  archive, = archives
+  name = re.escape(archive)
+  if not re.search(r"(?im)^.{0,160}\b(?:write|submit|package|deliver|single file)\b.{0,150}" + name, instruction):
+    return {}
+  members = {}
+  root_only = False
+  for m in re.finditer(r"(?ims)^##[ \t]+(?:deliverables?|deliverable format|what to deliver)[ \t]*\n(.*?)(?=^##?\s|\Z)", instruction):
+    section = m[1]
+    intro = section[:700]
+    if re.search(r"\b(?:choose|optional files|examples only|either)\b", intro, re.I):
+      continue
+    # The table form also permits packaging instructions later in the brief.
+    named = re.search(name + r"[`* ,]*containing\b", intro, re.I)
+    table = re.search(r"(?im)^\|\s*file\s*\|\s*required columns\s*\|\s*$", section)
+    if not named and not (table and re.search(r"\b(?:package|zip) them\b", instruction, re.I)):
+      continue
+    if named:
+      root_only |= bool(re.search(r"\bat (?:its |the (?:zip |archive )?)root\b", intro, re.I))
+    in_table = False
+    for raw in section.splitlines():
+      line = raw.strip()
+      if table and line == table[0].strip():
+        in_table = True
+        continue
+      if not line.startswith("|"):
+        in_table = False
+      if re.search(r"\b(?:optional|alternative|example|instead|or|may be)\b", line, re.I):
+        continue
+      columns = []
+      if in_table:
+        row = re.fullmatch(r"\|\s*`([\w.-]+)`\s*\|([^|]+)\|", line)
+        if row and row[1].lower().endswith(".csv") and re.fullmatch(r"\s*`[\w -]+`(?:\s*,\s*`[\w -]+`)*\s*", row[2]):
+          columns = re.findall(r"`([\w -]+)`", row[2])[:80]
+      elif named:
+        row = re.match(r"(?:###\s+)?\d+[.)]\s+\**`([\w.-]+)`", line)
+        if not row:
+          row = re.search(name + r"[`* ,]*containing\s+`([\w.-]+)`", line, re.I)
+      else:
+        continue
+      if row and PATH_RE.fullmatch(row[1]) and row[1] != archive:
+        members[row[1]] = columns
+  if not members or len(members) > 40 or len(json.dumps(members)) > 8192:
+    return {}
+  return dict(archive=archive, root_only=root_only, members=members)
+
+
 def deliverable_hints(instruction: str) -> list[str]:
   """File names that the instruction asks to produce (heuristic, for status checks)."""
   found: list[str] = []
@@ -866,6 +926,9 @@ def deliverable_hints(instruction: str) -> list[str]:
       continue
     if looks_output and p not in found and not p.lower().endswith("task.md"):
       found.append(p)
+  contract = archive_contract(instruction)
+  if contract.get("root_only"):
+    found = [p for p in found if p not in contract["members"]]
   return found[:30]
 
 
@@ -960,6 +1023,41 @@ class _IssueList(list):
             pass
 
 issues = _IssueList()
+
+archive_contract = {}
+if sys.argv[-1].startswith("PLE_ARCHIVE:"):
+    archive_contract = json.loads(sys.argv.pop()[len("PLE_ARCHIVE:"):])
+
+def check_members(path, archive):
+    if path != archive_contract.get("path"):
+        return
+    names = [e.filename for e in archive.infolist() if not e.is_dir()]
+    for name, columns in archive_contract["members"].items():
+        matches = [s for s in names if s == name or
+                   (not archive_contract["root_only"] and os.path.basename(s) == name)]
+        label = "ARCHIVE CONTRACT ERROR: %s!%s" % (path, name)
+        if not matches:
+            issues.append(label + " missing required member" + (" at ZIP root" if archive_contract["root_only"] else ""))
+        elif len(matches) != 1:
+            if len(set(matches)) == 1:
+                issues.append(label + " duplicate entries")
+            else:
+                issues.append("%s: ambiguous archive member %s, check paths" % (path, name))
+        elif columns:
+            try:
+                with archive.open(matches[0]) as f:
+                    raw = f.readline(65537)
+                if len(raw) > 65536:
+                    raise ValueError("large CSV header")
+                fields = next(csv.reader([raw.decode("utf-8-sig")], strict=True))
+                norm = lambda s: re.sub(r"[\W_]+", "", s.casefold())
+                found = {norm(field) for field in fields}
+                missing = [col for col in columns if norm(col) not in found]
+                if missing:
+                    issues.append(label + " missing CSV columns: " + ", ".join(missing))
+            except (ValueError, csv.Error, StopIteration):
+                issues.append("%s: inspect CSV header manually" % name)
+
 
 def numlike(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) or (isinstance(v, str) and bool(NUM.match(v.strip())) and any(c.isdigit() for c in v))
@@ -1431,6 +1529,7 @@ for p in paths:
     if low.endswith(".zip"):
         try:
             z = zipfile.ZipFile(p)
+            check_members(p, z)
             bad_member = z.testzip()
             if bad_member is not None:
                 issues.append("CORRUPT FILE ERROR: %s: zip CRC failure on member %s" % (p, bad_member))
@@ -1575,9 +1674,20 @@ def discover_validators(index_text: str) -> list[str]:
   return found[:20]
 
 
+def available_validators(instruction: str, index: str) -> list[str]:
+  """Do not promote an explicitly unavailable oracle to a mandatory tool."""
+  scripts = discover_validators(index)
+  if re.search(r"\bno oracle (?:is |will be )?(?:served|available)\b|"
+               r"\boracle\b.{0,60}\b(?:unusable|disabled|not available|cannot connect)\b|"
+               r"\bno verifier,? oracle\b", instruction, re.I):
+    scripts = [p for p in scripts if "oracle" not in os.path.basename(p).lower()]
+  return scripts
+
+
 class Recon:
   def __init__(self) -> None:
     self.preview_cache: dict[tuple[str, str], str] = {}
+    self.last_inventory: dict[str, tuple[str, dict, str]] = {}
     self.index = ""
     self.tools = ""
     self.hints: list[str] = []
@@ -1600,7 +1710,7 @@ async def recon(session: Session) -> Recon:
   res = await session.exec("python3 -c " + shlex.quote(TOOLS_SCRIPT) + " 2>&1", timeout_sec=120)
   r.tools = clip(str(res.get("output") or ""), 3_000)
   r.hints = deliverable_hints(session.instruction)
-  r.validators = discover_validators(r.index)
+  r.validators = available_validators(session.instruction, r.index)
   r.baseline, snap_ok = await snapshot_ex(session, r.hints)
   # v3.12 r3: the snapshot's own success flag decides; no second snapshot run (which could time out again).
   r.baseline_ok = snap_ok
@@ -1668,12 +1778,111 @@ MCP_CALL = fn("mcp_call", "Call a tool on one of the task's MCP servers. 'argume
 MCP_SCHEMA = fn("mcp_describe", "Show the full input schema of one MCP tool.", {"server": {"type": "string"}, "tool": {"type": "string"}}, ["tool"])
 STATUS = fn("deliverable_status", "List deliverable files currently present (paths, sizes), compare them with the recon baseline hashes (unchanged shipped stubs are flagged as not delivered), and run quick integrity and package-hygiene checks (zip integrity and freshness, python compile, office/pdf/ifc open, placeholder tokens).", {}, [])
 
+def geometry_plan(data):
+  """Bounded integer-grid optimizers. Never write into the task workspace."""
+  def integer(n):
+    if type(n) is not int or abs(n) > 10**12:
+      raise ValueError("use bounded integer coordinates in one consistent unit")
+    return n
+
+  def rows(key, width, limit):
+    raw = data[key]
+    if not isinstance(raw, list) or len(raw) > limit:
+      raise ValueError(f"{key} must be a list of at most {limit} rows")
+    out = []
+    for row in raw:
+      if not isinstance(row, list) or len(row) != width:
+        raise ValueError(f"{key} needs {width} numbers per row")
+      row = tuple(map(integer, row))
+      if (width == 2 and row[0] > row[1]) or (width == 6 and any(row[i] >= row[i+3] for i in range(3))):
+        raise ValueError("inverted interval or non-positive box size")
+      out.append(row)
+    return out
+
+  if not isinstance(data, dict):
+    raise ValueError("expected an object")
+  if data.get("mode") == "cover":
+    if set(data) != {"mode", "windows", "allowed"}:
+      raise ValueError("cover requires windows and allowed")
+    # Earliest deadline first. Replacing any feasible first hit by the
+    # rightmost allowed hit in this window preserves every later window it hit.
+    from bisect import bisect_right
+    allowed = sorted(rows("allowed", 2, 5000))
+    union = []
+    for left, right in allowed:
+      if union and left <= union[-1][1] + 1:
+        union[-1] = (union[-1][0], max(right, union[-1][1]))
+      else:
+        union.append((left, right))
+    starts = [l for l, r in union]
+    hits = []
+    windows = rows("windows", 2, 5000)
+    for idx, (left, right) in sorted(enumerate(windows), key=lambda r:r[1][1]):
+      if hits and hits[-1] >= left:
+        continue
+      pos = bisect_right(starts, right) - 1
+      if pos < 0 or union[pos][1] < left:
+        return {"feasible": False, "unreachable_window_index": idx}
+      hits.append(min(right, union[pos][1]))
+    return {"feasible": True, "centers": hits, "count": len(hits),
+            "scope": "One-dimensional coverage only. Check full run lengths, connections and clearances."}
+  if data.get("mode") != "shift" or set(data) != {"mode","moving","fixed","axis","bounds","gap"}:
+    raise ValueError("shift requires moving, fixed, axis, bounds and gap")
+  moving, fixed = rows("moving", 6, 300), rows("fixed", 6, 5000)
+  if not moving or len(moving) * len(fixed) > 100000:
+    raise ValueError("provide a moving group and at most 100000 cross-group pairs")
+  axis, gap = integer(data["axis"]), integer(data["gap"])
+  bounds = data["bounds"]
+  if axis not in (0,1,2) or gap < 0 or not isinstance(bounds,list) or len(bounds) != 2:
+    raise ValueError("bad axis, gap or displacement bounds")
+  lo, hi = map(integer, bounds)
+  if lo > hi:
+    raise ValueError("displacement bounds reversed")
+  cross = [i for i in range(3) if i != axis]
+  # A fixed box forbids an open interval of shifts when there is
+  # insufficient separation on both other axes. Endpoints are legal.
+  bad = []
+  for a in moving:
+    for b in fixed:
+      if any(a[i+3] + gap <= b[i] or b[i+3] + gap <= a[i] for i in cross):
+        continue
+      l = max(lo, b[axis] - gap - a[axis+3] + 1)
+      r = min(hi, b[axis+3] + gap - a[axis] - 1)
+      if l <= r:
+        bad.append((l,r))
+  free = []
+  start = lo
+  for left, right in sorted(bad):
+    if left > start:
+      free.append((start,left-1))
+    start = max(start, right+1)
+  if start <= hi:
+    free.append((start,hi))
+  if not free:
+    return {"feasible": False, "reason": "No allowed translation on this axis."}
+  best = min((max(l, min(0,r)) for l,r in free), key=lambda d:(abs(d),d))
+  return {"feasible": True, "axis": axis, "shift": best, "segments": len(free),
+          "scope": "Moving versus fixed only. Verify internal clashes, boundaries, schedule and connectivity."}
+
+
+GEOMETRY = fn("geometry_plan",
+    "Read-only integer grid optimizer. Supply JSON text or a JSON file path, one consistent unit. "
+    'For movable items only: {"mode":"shift","moving":[[xmin,ymin,zmin,xmax,ymax,zmax]],'
+    '"fixed":[...],"axis":1,"bounds":[minShift,maxShift],"gap":0}. '
+    "Returns nearest feasible common displacement on X=0,Y=1,Z=2 versus fixed boxes. "
+    "Derive bounds from permitted travel. Never move fixed drawing locations. "
+    'For parallel routes: {"mode":"cover","windows":[[lo,hi],...],"allowed":[[lo,hi],...]}. '
+    "Returns fewest center positions hitting every inclusive window within allowed ranges. "
+    "Verify final solids, constraints and connectivity independently.",
+    {"problem": {"type": "string", "description": "JSON object as text or path"}}, ["problem"])
+
+
 WORK_TOOLS = [SHELL, READ, WRITE, EDIT, IMAGE, STATUS]
 READ_ONLY_TOOLS = [SHELL, READ, IMAGE, STATUS]
 
 BUILTIN_TOOL_NAMES = frozenset({
     "shell", "read_file", "read", "write_file", "write", "edit_file", "edit",
-    "list_files", "view_image", "deliverable_status", "mcp_call", "mcp_describe", "mcp_bind_tools",
+    "list_files", "view_image", "geometry_plan", "deliverable_status", "mcp_call", "mcp_describe", "mcp_bind_tools",
 })
 READ_ONLY_PARALLEL_TOOLS = frozenset({"read_file", "read", "list_files", "mcp_describe"})
 _MCP_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -2195,6 +2404,8 @@ def show(p):
             ifc_sum, ifc_diags = _check_ifc(p, st.st_size)
             info += "  " + ifc_sum
             extra_lines.extend(ifc_diags)
+    except zipfile.BadZipFile as e:
+        info += "  archive: CORRUPT " + str(e)
     except Exception as e:
         info += "  check error: %s: %s" % (type(e).__name__, e)
     if st.st_size == 0:
@@ -2339,6 +2550,108 @@ with tempfile.TemporaryDirectory(prefix="ple-ifc-") as tmp:
     inventory = [[kind, role, n] for (kind,role),n in counts.most_common(32)]
     print("IFC inventory (class, object type, count):", json.dumps(inventory),
           "groups omitted:", max(0,len(counts)-32), flush=True)
+    # Exact occupied solids, not just equal axis-aligned bounding boxes. Limit the
+    # check to a single block in the body, and compare in the same world context.
+    # Nested assemblies can intentionally reuse a solid, so this is advisory.
+    try:
+        import itertools
+        import numpy as np
+        from ifcopenshell.util.placement import get_local_placement, get_axis2placement
+        groups = {}
+        boxes = collections.defaultdict(list)
+        checked = 0
+        for item in elements[:4000]:
+            try:
+                bodies = [rep for rep in item.Representation.Representations
+                          if str(rep.RepresentationIdentifier).lower() == "body"]
+                if len(bodies) != 1 or len(bodies[0].Items) != 1:
+                    continue
+                rep = bodies[0]
+                block = rep.Items[0]
+                if not item.ObjectPlacement.is_a("IfcLocalPlacement"):
+                    continue
+                matrix = get_local_placement(item.ObjectPlacement)
+                if block.is_a("IfcBlock"):
+                    sizes = (block.XLength, block.YLength, block.ZLength)
+                    if not all(np.isfinite(x) and x > 0 for x in sizes):
+                        continue
+                    matrix = matrix @ get_axis2placement(block.Position)
+                    local = np.array([(*xyz, 1.) for xyz in itertools.product(*[(0., x) for x in sizes])])
+                elif block.is_a() == "IfcExtrudedAreaSolid":
+                    # Exact rectangular prisms only. Rounded, hollow and tapered
+                    # profiles or non-normal sweeps have different occupied volumes.
+                    profile = block.SweptArea
+                    if profile.is_a() != "IfcRectangleProfileDef" or profile.ProfileType != "AREA":
+                        continue
+                    dx, dy, depth = profile.XDim, profile.YDim, block.Depth
+                    direction = np.array(block.ExtrudedDirection.DirectionRatios)
+                    if (not all(np.isfinite(x) and x > 0 for x in (dx, dy, depth))
+                            or direction.shape != (3,) or not np.isfinite(direction).all()
+                            or np.any(direction[:2] != 0) or direction[2] == 0):
+                        continue
+                    if block.Position is not None:
+                        matrix = matrix @ get_axis2placement(block.Position)
+                    if profile.Position is not None:
+                        matrix = matrix @ get_axis2placement(profile.Position)
+                    local = np.array([(x, y, z, 1.) for x, y, z in itertools.product(
+                        (-dx/2, dx/2), (-dy/2, dy/2), (0., np.sign(direction[2])*depth))])
+                else:
+                    continue
+                points = (local @ matrix.T)[:, :3]
+                if not np.all(np.isfinite(points)):
+                    continue
+                corners = frozenset(map(tuple, np.round(points, 6)))
+                if len(corners) != 8:
+                    continue
+                key = (rep.ContextOfItems.id(), corners)
+                groups.setdefault(key, []).append(item.id())
+                checked += 1
+                # A world-aligned solid has all eight combinations of two
+                # coordinates per axis. Do not treat a rotated envelope as solid.
+                if all(len({p[i] for p in corners}) == 2 for i in range(3)):
+                    boxes[key[0]].append((points.min(0), points.max(0), item.id(), corners))
+            except Exception:
+                continue
+        shared = [ids for ids in groups.values() if len(ids) > 1]
+        if shared:
+            pairs = sum(len(g)*(len(g)-1)//2 for g in shared)
+            print("IFC COINCIDENT BLOCKS:", pairs, "pair(s) with matching world corners.",
+                  "Example STEP IDs:", [ids[:4] for ids in shared[:6]], flush=True)
+        if checked:
+            print("Checked exact block and rectangular prism coincidences for %d of %d elements." %
+                  (checked, len(elements)), flush=True)
+        # Count only positive penetration beyond rounding/context precision.
+        # Distinct assembly components may deliberately share material.
+        hits, examples = 0, []
+        for context, records in boxes.items():
+            if len(records) < 2:
+                continue
+            eps = max(1e-6, float(getattr(model.by_id(context), "Precision", None) or 0))
+            records.sort(key=lambda row: row[0][0])
+            lo = np.array([row[0] for row in records])
+            hi = np.array([row[1] for row in records])
+            ends = np.searchsorted(lo[:, 0], hi[:, 0] - eps)
+            labels = {}
+            gid = np.array([labels.setdefault(row[3], len(labels)) for row in records])
+            for i, stop in enumerate(ends):
+                if stop <= i + 1:
+                    continue
+                window = slice(i + 1, stop)
+                depths = np.minimum(hi[i], hi[window]) - np.maximum(lo[i], lo[window])
+                match = np.flatnonzero((gid[window] != gid[i]) & (depths > eps).all(axis=1))
+                hits += len(match)
+                for offset in match[:6-len(examples)]:
+                    j = i + 1 + offset
+                    examples.append([records[i][2], records[j][2], depths[offset].round(6).tolist()])
+        if hits:
+            print("IFC BLOCK OVERLAPS:", hits, "pair(s) excluding coincidences.",
+                  "STEP IDs and XYZ intersection sizes in model units:", examples, flush=True)
+        if boxes:
+            print("Checked %d world-axis-aligned blocks for additional overlaps. "
+                  "Check other shapes, clearances and connections separately." %
+                  sum(map(len, boxes.values())), flush=True)
+    except Exception:
+        print("Single-solid check unavailable. Inspect geometry separately.", flush=True)
     log = validate.json_logger()
     validate.validate(model, log, express_rules=True)
     errors = [s for s in log.statements if str(s.get("level","error")).lower() == "error"]
@@ -2369,6 +2682,43 @@ def ifc_generator(instruction: str, paths: list[str]) -> str | None:
   return matches[0] if len(matches) == 1 else None
 
 
+def inventory_delta(rc: Recon, key: tuple[str, str], report: str) -> str:
+  """Compare consecutive complete snapshots of one generator, including cache hits."""
+  path, digest = key
+  prefix = "IFC inventory (class, object type, count): "
+  line = next((s for s in report.splitlines() if s.startswith(prefix)), "")
+  if not line.endswith(" groups omitted: 0"):
+    return report
+  try:
+    rows = json.loads(line[len(prefix):-len(" groups omitted: 0")])
+    if not isinstance(rows, list):
+      return report
+    counts = {(kind, label): int(n) for kind, label, n in rows}
+  except (TypeError, ValueError):
+    return report
+  prev, old, note = rc.last_inventory.get(path, (None, {}, ""))
+  if digest != prev:
+    lost = [[kind, label, n, counts.get((kind, label), 0)] for (kind,label), n in old.items()
+            if counts.get((kind, label), 0) < n]
+    note = ("\nIFC COUNT DROP (class, type, previous, current): " +
+            json.dumps(lost[:8]) if lost else "")
+    rc.last_inventory[path] = (digest, counts, note)
+  return report + note
+
+
+def spatial_review(status: str) -> str:
+  """One bounded review can cover both lost types and duplicate solids."""
+  clues = [line[:600] for line in status.splitlines()
+           if line.startswith(("IFC COUNT DROP (", "IFC COINCIDENT BLOCKS:", "IFC BLOCK OVERLAPS:"))]
+  if not clues:
+    return ""
+  return ("\n" + "\n".join(clues[:3]) +
+          "\nCheck changed types against the issued schedule and inspect the world coordinates. "
+          "Reclassification and shared assembly geometry can be intentional. "
+          "Do not copy coordinates from an earlier layout without checking for collisions. "
+          "Resolve confirmed issues and identify any remaining uncertainty.")
+
+
 async def replay_ifc(session: Session, rc: Recon, delivered: list[str], current: dict) -> str:
   if not rc.baseline_ok:
     return ""
@@ -2380,7 +2730,7 @@ async def replay_ifc(session: Session, rc: Recon, delivered: list[str], current:
     return ""
   key = (source, digest)
   if key in rc.preview_cache:
-    return rc.preview_cache[key]
+    return inventory_delta(rc, key, rc.preview_cache[key])
   left = session.time_left()
   if left is not None and left < 120:
     return "IFC replay incomplete: insufficient time. Verify manually."
@@ -2391,14 +2741,23 @@ async def replay_ifc(session: Session, rc: Recon, delivered: list[str], current:
     return "IFC replay incomplete. Check the exact CLI and strict schema manually. " + clip(out, 900)
   report = _clip_diagnostics(out, 3800)
   rc.preview_cache[key] = report
-  return report
+  return inventory_delta(rc, key, report)
 
 
-def inventory_claims(summary: str, status: str) -> str:
+def inventory_discrepancies(summary: str, status: str) -> str:
   """Point the reviewer to quantity claims. Labels can differ, so never gate on a name alone."""
   if "IFC inventory (class, object type, count):" not in status:
     return ""
-  claims = re.findall(r"\b[1-9]\d{0,5}\s+[A-Z][A-Z0-9]{1,14}s\b", summary)
+  claims = []
+  for match in re.finditer(r"\b[1-9]\d{0,5}[ \t]+[A-Z][A-Z0-9]{1,14}s\b", summary):
+    left = summary[max(0, match.start()-48):match.start()]
+    right = summary[match.end():match.end()+40]
+    # Common explicit denials should not themselves trigger another correction.
+    if re.search(r"\b(?:missing|omitted|lack|unverified|could not verify|unable to confirm)[: *]*$", left, re.I):
+      continue
+    if re.match(r"^(?:\s+(?:are|were))?\s+(?:absent|unverified|missing|not (?:found|verified|included))\b", right, re.I):
+      continue
+    claims.append(match[0])
   if not claims:
     return ""
   line = next((ln for ln in status.splitlines() if ln.startswith("IFC inventory (class, object type, count):")), "")
@@ -2415,9 +2774,14 @@ def inventory_claims(summary: str, status: str) -> str:
     count = counts.get(plural[:-1], 0)
     if count != int(qty):
       notes.append(f"{claim} claimed, {count} matching elements in displayed ObjectTypes")
-  if not notes:
+  return " | ".join(notes)
+
+
+def inventory_claims(summary: str, status: str) -> str:
+  detail = inventory_discrepancies(summary, status)
+  if not detail:
     return ""
-  return ("\nInventory review required: " + " | ".join(notes) +
+  return ("\nInventory review required: " + detail +
           ". An alias or omitted group can explain a difference. Inspect the IFC and source "
           "schedule. Resolve discrepancies before PASS or correct the unsupported claims.")
 
@@ -2456,6 +2820,11 @@ async def delivery_report(session: Session, rc: Recon) -> tuple[str, list[str]]:
       "python3 -c " + shlex.quote(HYGIENE_SCRIPT) + " " + shlex.quote(json.dumps(targets[:80]))
       + " " + " ".join(shlex.quote(x) for x in roots)
   )
+  if any(path.lower().endswith(".zip") for path in targets):
+    contract = archive_contract(session.instruction)
+    matches = [p for p in targets[:80] if os.path.basename(p) == contract.get("archive")]
+    if len(matches) == 1:
+      cmd += " " + shlex.quote("PLE_ARCHIVE:" + json.dumps(dict(contract, path=matches[0])))
   try:
     res = await session.exec(cmd + " 2>&1", timeout_sec=180)
     lines.append(_clip_diagnostics(str(res.get("output") or "").strip(), 4000))
@@ -2658,6 +3027,9 @@ class Tools:
 
   def specs(self, read_only: bool) -> list[dict[str, Any]]:
     tools = list(READ_ONLY_TOOLS if read_only else WORK_TOOLS)
+    if re.search(r"\b(?:IFC(?:4\w*)?|routing|route|clearances?|layout|clashes|clash|spacing|placement)\b",
+                 str(getattr(self.s, "instruction", "")), re.I):
+      tools.append(GEOMETRY)
     if self.rc.mcp:
       total_mcp = sum(len(c.tools) for c in self.rc.mcp.values())
       if self.mcp_projected:
@@ -2719,6 +3091,21 @@ class Tools:
         return self.mcp_describe(args)
       if name == "mcp_bind_tools":
         return self.mcp_bind_tools(args)
+      if name == "geometry_plan":
+        raw = args.get("problem")
+        if not isinstance(raw, str) or not raw.strip():
+          return "error: provide problem JSON or a path"
+        if not raw.lstrip().startswith("{"):
+          blob, _ = await self.s.read_bytes(raw)
+          if not blob or len(blob) > 512000:
+            return "error: expected a readable JSON file of at most 512000 bytes"
+          raw = blob.decode("utf-8")
+        if len(raw) > 512000:
+          return "error: problem too large"
+        result = await asyncio.to_thread(geometry_plan, json.loads(raw))
+        if result.get("count",0) > 1000:
+          return "error: more than 1000 positions needed, solve in task code"
+        return json.dumps(result)
       if name == "deliverable_status":
         base = await deliverable_status(self.s, self.rc)
         report, _ = await delivery_report(self.s, self.rc)
@@ -3271,7 +3658,7 @@ def context_block(session: Session, rc: Recon) -> str:
     parts.append(
         "## Task-provided validator / verifier / oracle scripts discovered in the workspace\n"
         + "\n".join(f"- {v}" for v in rc.validators)
-        + "\nMANDATORY: If the workspace ships a validator, verifier, or oracle client, you MUST inspect and run it against your final deliverable and resolve every failure it reports before finishing."
+        + "\nInspect relevant local validators before use. Run the checks the task permits, then resolve their findings. Respect the brief's limits on verifier access."
     )
   if rc.baseline_summary:
     parts.append("## Baseline of existing candidate deliverable files at start (sha256 prefix, size, path)\n" + rc.baseline_summary)
@@ -3307,7 +3694,7 @@ def _postfix_failure_summary(label: str, status: str) -> str:
 
 # v3.12: "UNIT SCALE WARNING:" is advisory (it fires on valid metric site models placed in survey/UTM
 # coordinates); it is still shown to the reviewer, but no longer blocks PASS by itself.
-DET_ERROR_TOKENS = ("IFC REPLAY ERROR:", "IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:")
+DET_ERROR_TOKENS = ("ARCHIVE CONTRACT ERROR:", "IFC REPLAY ERROR:", "IFC STEP ERROR:", "IFC OPEN ERROR:", "IFC VALIDATE ERROR:", "IFC OVERLAP WARNING:", "SYNTAX ERROR:", "ZERO-BYTE FILE ERROR:", "CORRUPT FILE ERROR:", "HEADER-ONLY SHEET ERROR:", "FORMULA ERROR:", "IFC EXPRESS ERROR:", "IFC REPRESENTATION ERROR:", "IFC EMPTY GEOMETRY ERROR:", "CONTRACT VERIFICATION ERROR:")
 # Only STATUS_SCRIPT prints these, on its "<path>  <n> bytes ..." lines; anchoring keeps free text such as
 # /tmp/ple_verify_all.py stdout (e.g. "Checked CORRUPT archives: 0") from counting as a deterministic error.
 DET_LINE_RES = (
@@ -3418,6 +3805,11 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
       {"role": "system", "content": SYSTEM},
       {"role": "user", "content": (
           f"# Task\n{task}\n\n{ctx}"
+          + ("\nFor drawings, read all governing sheets with view_image and record identifiers, dimensions, "
+             "units, orientation and sheet references before placing objects. Keep issued locations fixed. "
+             "Use geometry_plan for permitted translations or parallel branch coverage. Test the final "
+             "output for intersections, end-to-end connections and full required coverage."
+             if GEOMETRY in tools.specs(False) else "")
           + (f"\n\n# Plan from the planning engineer\n{plan}" if plan else "")
           + "\n\nStart by confirming the deliverables and their exact paths, then produce a complete first version early. If helpful, write a fast standalone constraint checker at /tmp/ple_verify_all.py (exit 0 on pass, non-zero on failure) — the harness runs it automatically in deterministic hygiene gates."
       )},
@@ -3449,6 +3841,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
   await session.log(f"after work: tokens={budget.total}; delivered={delivered}; status: {status[:800]}")
 
   rounds = 0
+  reconciled = False
   while long_task and rounds < MAX_FIX_ROUNDS:
     left = session.time_left()
     if left is not None and left < max(240.0, total * 0.04):
@@ -3459,7 +3852,7 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     review_until = None
     if session.deadline is not None:
       review_until = time.monotonic() + max(60.0, (session.time_left() or 0) * 0.45)
-    claim_note = inventory_claims(summary, status)
+    claim_note = inventory_claims(summary, status) + spatial_review(status)
     review = [
         {"role": "system", "content": SYSTEM + "\n\n" + REVIEWER},
         {"role": "user", "content": (
@@ -3482,21 +3875,31 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     missing = "MISSING:" in status or "no deliverable files found" in status or not delivered
     det_error = has_det_error(status)
     await session.log(f"review {rounds}: {verdict[:1200]}")
-    if review_err:
-      if not missing and not det_error:
-        break
-    elif (not verdict.strip() or first == "PASS") and not missing and not det_error:
+    # A reviewer can approve an unsupported count even with the inventory
+    # visible. Request one reconciliation when there is no other repair due.
+    # Name mismatches can be aliases. Never fabricate geometry to match a claim.
+    no_review_fixes = bool(review_err) or not verdict.strip() or first == "PASS"
+    reconcile = bool(claim_note and not reconciled and not missing and not det_error and not review_err)
+    if no_review_fixes and not missing and not det_error and not reconcile:
       break
     left = session.time_left()
     if left is not None and left < 180:
       break
     fix_until = None if session.deadline is None else session.deadline - 90
-    if review_err or not verdict.strip() or first == "PASS":
+    if reconcile and no_review_fixes:
+      await session.log("inventory: one bounded reconciliation after review")
+      note = ("Check the latest generated product against the original schedule. Identify matching "
+              "entities by ID and class, including aliases. Correct the generator only for defects "
+              "established from the brief. When evidence is incomplete, withdraw unsupported counts "
+              "from the summary. Do not invent positions or add objects merely to make counts match.\n")
+    elif no_review_fixes:
       note = "The independent review left unresolved deterministic findings. Resolve them before finishing.\n\n"
     else:
       note = f"An independent reviewer checked your deliverables and found these gaps:\n{verdict}\n\n"
     if claim_note:
       note += claim_note + "\n"
+      if not missing and not det_error:
+        reconciled = True
     if missing:
       note += "Some required deliverables appear to be missing or are still unchanged shipped stubs/placeholders. Write every required deliverable to its exact path now.\n\n"
     if det_error:
@@ -3551,5 +3954,12 @@ async def _solve(session: Session, model: Model, budget: Budget) -> str:
     await session.log(f"post-fix hygiene error: {exc}")
 
   final = summary or session.final_message or ("Deliverable status:\n" + status)
+  if any(s.startswith(("IFC COINCIDENT BLOCKS:", "IFC BLOCK OVERLAPS:")) for s in status.splitlines()):
+    final = ("Some generated block bodies share the same space. Confirm whether the shared geometry "
+             "is intentional before relying on the layout.\n\n" + final)
+  detail = inventory_discrepancies(final, status)
+  if detail:
+    final = ("Unverified equipment counts in the following report. " + detail +
+             ". An alias or omitted group may explain the difference. The schedule still needs checking.\n\n" + final)
   session.final_message = final
   return final

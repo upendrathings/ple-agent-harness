@@ -2,7 +2,7 @@
 """Dev-only PLE_ABLATION=bare switch: default path unchanged, bare path skips plan/gates/review/fix. Zero model API calls.
 
 Runs harness.solve end to end against a scripted fake model and a fake session.
-HARNESS_DIR: entry directory under test (default: the v3.12 worktree).
+HARNESS_DIR: entry directory under test (default: this checkout).
 BASE_HARNESS: optional harness.py of the pre-switch commit; the default path is compared against it.
 """
 from __future__ import annotations
@@ -18,7 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 
-ENTRY_DIR = Path(os.environ.get("HARNESS_DIR", "/workspace/kaggle-agent-harness/v312-work/wt"))
+ENTRY_DIR = Path(os.environ.get("HARNESS_DIR", str(Path(__file__).resolve().parents[2])))
 BASE_HARNESS = os.environ.get("BASE_HARNESS", "")
 sys.path.insert(0, str(ENTRY_DIR))
 import harness as H  # noqa: E402

@@ -1,4 +1,4 @@
-# Plan-Verify 3.14
+# Plan-Verify 3.19
 
 A Python agent for [Physical-Engineering’s Last Exam](https://www.kaggle.com/competitions/physical-engineerings-last-exam). The harness uses `google-cloud/gemini-4-neon` for the competition.
 
@@ -7,6 +7,12 @@ A Python agent for [Physical-Engineering’s Last Exam](https://www.kaggle.com/c
 [Verification record](docs/verification_v314.md) · [Replay results](docs/replay_v314.json) · [Coverage of all 29 tasks](docs/dev_coverage.csv) · [Historical runs](docs/ledger.md)
 
 ![Verification workflow](docs/figures/fig1_architecture_v314.png)
+
+## What changed in 3.19
+
+The harness compares complete inventories across generator revisions. It can request a second look even when the model approves the work. It checks matching world corners for simple rectangular solids and tests for partial penetration between world-axis-aligned boxes. A bounded geometry tool can find an allowed translation or a minimum set of service locations along one axis. Neither test establishes full coordination of a building.
+
+The [controlled experiments](docs/verification_v319.md) also cover missing files and columns in archives. Across 50 deliberate omissions, v3.14 identified none by name and v3.19 identified all 50. These are diagnostic results. The figures and six historical exports below predate this change.
 
 ## Runtime
 
@@ -17,7 +23,7 @@ A Python agent for [Physical-Engineering’s Last Exam](https://www.kaggle.com/c
 
 ## Reproduction and scope
 
-Follow [the test and evaluation steps](docs/verification_v314.md). The committed artifacts cover six previous Flash-Lite runs. Local rewards average 0.0440 on these six and 0.0091 across 29 when missing exports contribute zero. The new replay flagged three historical zero-reward outputs, up from two. The three positive-reward outputs remained unflagged. This measures diagnostic coverage on a small, known sample. There is no new live Neon score.
+Follow [the test and evaluation steps](docs/verification_v314.md). The committed artifacts cover six previous Flash-Lite runs. Local rewards average 0.0440 on these six and 0.0091 across 29 when missing exports contribute zero. The v3.14 replay flagged three historical zero-reward outputs, up from two. The three positive-reward outputs remained unflagged. This measures diagnostic coverage on a small, known sample. There is no new live Neon score.
 
 ![Observed compute and illustrative cost](docs/figures/fig2_score_and_cost_v314.png)
 
