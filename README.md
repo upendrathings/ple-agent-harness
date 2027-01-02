@@ -1,4 +1,4 @@
-# Plan-Verify 3.19
+# Plan-Verify 3.20
 
 A Python agent for [Physical-Engineering’s Last Exam](https://www.kaggle.com/competitions/physical-engineerings-last-exam). The harness uses `google-cloud/gemini-4-neon` for the competition.
 
@@ -7,6 +7,10 @@ A Python agent for [Physical-Engineering’s Last Exam](https://www.kaggle.com/c
 [Verification record](docs/verification_v314.md) · [Replay results](docs/replay_v314.json) · [Coverage of all 29 tasks](docs/dev_coverage.csv) · [Historical runs](docs/ledger.md)
 
 ![Verification workflow](docs/figures/fig1_architecture_v314.png)
+
+## What changed in 3.20
+
+We checked the instructions for all 29 development tasks. On twelve ZIP briefs, the new parser identified 60 of 60 deliberately removed filenames, up from 26. One incorrect alert on a complete filename list also disappeared. See the [method, negative controls and limitations](docs/verification_v320.md). The agent now gets a one-turn prompt to change tools after three unchanged inspections. The earlier architecture diagram shows the underlying review loop.
 
 ## What changed in 3.19
 

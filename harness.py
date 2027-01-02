@@ -2,6 +2,9 @@
 
 Flow for each task:
 
+v3.20 handles more explicit ZIP lists, expands finite filename templates,
+and redirects repeated unchanged observations for one turn.
+v3.19 checks rectangular IFC extrusions in world coordinates.
 v3.18 adds constrained block displacement and interval coverage solvers.
 v3.17 checks partial overlaps between world-aligned single blocks.
 
@@ -866,45 +869,75 @@ def archive_contract(instruction: str) -> dict:
     return {}
   archive, = archives
   name = re.escape(archive)
-  if not re.search(r"(?im)^.{0,160}\b(?:write|submit|package|deliver|single file)\b.{0,150}" + name, instruction):
+  if not re.search(r"(?im)^.{0,160}\b(?:write|submit|package|deliver|produce|hand back|single file)\b.{0,150}" + name, instruction):
     return {}
   members = {}
   root_only = False
-  for m in re.finditer(r"(?ims)^##[ \t]+(?:deliverables?|deliverable format|what to deliver)[ \t]*\n(.*?)(?=^##?\s|\Z)", instruction):
-    section = m[1]
+  # Scope filename rules to a delivery section, never the whole brief.
+  # A new section can explicitly package the preceding numbered items.
+  scoped = re.sub(r"(?im)^# [^\n]{1,100}\bsubmission requirements[ \t]*\n(?=\s*write [^\n]{1,170}\bcontaining the \w+ files above\b)", "\n", instruction)
+  sections = [m[1] for m in re.finditer(
+      r"(?ims)^##[ \t]+(?:deliverables?|deliverable format|what (?:you must |to )deliver|what you are asked to produce)[ \t]*\n(.*?)(?=^##?\s|\Z)", scoped)]
+  # An imperative list may have no Markdown heading. Stop at the first paragraph break after the list.
+  handoff = re.search(r"(?im)^hand back[ \t]+`?[\w./-]*" + name + r"`? containing[ :\t]*\n", instruction)
+  if handoff:
+    sections.append(handoff[0] + instruction[handoff.end():].lstrip().split("\n\n", 1)[0])
+  for section in sections:
     intro = section[:700]
-    if re.search(r"\b(?:choose|optional files|examples only|either)\b", intro, re.I):
+    if re.search(r"\b(?:choose|optional files|examples only|either)\b", intro.split("\n\n")[0], re.I):
       continue
-    # The table form also permits packaging instructions later in the brief.
-    named = re.search(name + r"[`* ,]*containing\b", intro, re.I)
-    table = re.search(r"(?im)^\|\s*file\s*\|\s*required columns\s*\|\s*$", section)
-    if not named and not (table and re.search(r"\b(?:package|zip) them\b", instruction, re.I)):
+    anchor = re.search(name + r"[`* ,]*(?:\(at most [^()\n]{1,90}\)\s*)?containing\b", section, re.I)
+    backwards = bool(anchor and re.match(r"\s+the \w+ files above\b", section[anchor.end():], re.I))
+    if anchor and not backwards and anchor.start() > 700:
       continue
-    if named:
-      root_only |= bool(re.search(r"\bat (?:its |the (?:zip |archive )?)root\b", intro, re.I))
+    table = re.search(r"(?im)^\|\s*file\s*\|\s*(required columns|what it is)\s*\|\s*$", section)
+    if not anchor and not (table and re.search(r"\b(?:package|zip) them\b", instruction, re.I)):
+      continue
+    if anchor:
+      listing = section if backwards else section[anchor.start():]
+      header = section[anchor.start():anchor.end()+200]
+      if re.search(r"\b(?:optional|either|choose|examples only)\b", header.split("\n\n")[0], re.I):
+        continue
+    else:
+      header, listing = intro, section
+    root_only |= bool(re.search(r"\bat (?:its |the (?:zip |archive )?)?(?:root|top level)\b|\bno enclosing folder\b", header, re.I))
+    # Expand only an explicit finite variable, as a separate filename token.
+    enum = re.search(r"\bfor [*]*each[*]* [^\n{}]{0,70}?\b([A-Z]) in \{([\w, -]{1,160})\}",header)
+    variants = [v.strip() for v in enum[2].split(",")] if enum else []
+    if enum and (len(variants) > 20 or any(not re.fullmatch(r"[\w-]{1,40}",v) for v in variants)):
+      continue
     in_table = False
-    for raw in section.splitlines():
+    for raw in listing.splitlines():
       line = raw.strip()
       if table and line == table[0].strip():
         in_table = True
         continue
       if not line.startswith("|"):
         in_table = False
-      if re.search(r"\b(?:optional|alternative|example|instead|or|may be)\b", line, re.I):
-        continue
+      if re.match(r"^#{1,6}\s+(?!\d+[.)])", line):
+        break
       columns = []
       if in_table:
         row = re.fullmatch(r"\|\s*`([\w.-]+)`\s*\|([^|]+)\|", line)
-        if row and row[1].lower().endswith(".csv") and re.fullmatch(r"\s*`[\w -]+`(?:\s*,\s*`[\w -]+`)*\s*", row[2]):
+        if row and table[1].lower() == "required columns" and row[1].lower().endswith(".csv") and re.fullmatch(r"\s*`[\w -]+`(?:\s*,\s*`[\w -]+`)*\s*", row[2]):
           columns = re.findall(r"`([\w -]+)`", row[2])[:80]
-      elif named:
-        row = re.match(r"(?:###\s+)?\d+[.)]\s+\**`([\w.-]+)`", line)
+      elif anchor:
+        row = re.match(r"(?:###\s+)?\**(?:\d+[.)]|[-+*])\s+\**`([\w.-]+)`", line)
         if not row:
           row = re.search(name + r"[`* ,]*containing\s+`([\w.-]+)`", line, re.I)
       else:
         continue
-      if row and PATH_RE.fullmatch(row[1]) and row[1] != archive:
-        members[row[1]] = columns
+      if not row or not PATH_RE.fullmatch(row[1]) or row[1] == archive:
+        continue
+      if re.search(r"\b(?:optional|alternative|example|instead|or|may be(?! split)|if applicable|if needed)\b", line, re.I):
+        continue
+      names = [row[1]]
+      if enum:
+        token = r"(?<![a-zA-Z0-9])" + enum[1] + r"(?![a-zA-Z0-9])"
+        if re.search(token,row[1]):
+          names = [re.sub(token,v,row[1]) for v in variants]
+      for member in names:
+        members[member] = columns
   if not members or len(members) > 40 or len(json.dumps(members)) > 8192:
     return {}
   return dict(archive=archive, root_only=root_only, members=members)
@@ -917,6 +950,8 @@ def deliverable_hints(instruction: str) -> list[str]:
     p = m.group(1)
     line_start = instruction.rfind("\n", 0, m.start()) + 1
     context = instruction[max(line_start, m.start() - 160) : m.end() + 40]
+    if re.search(r"(?i)\b(?:review|against|read|consult)\s+[`* ]*$", instruction[max(line_start,m.start()-45):m.start()]) and "output/" not in p.lower():
+      continue
     looks_output = "output" in p.lower() or "deliver" in p.lower() or DELIVER_WORDS.search(context)
     # A generator's optional preview and a named optional sidecar are not extra deliverables.
     nearby = instruction[max(0, m.start()-115):m.start()]
@@ -927,8 +962,9 @@ def deliverable_hints(instruction: str) -> list[str]:
     if looks_output and p not in found and not p.lower().endswith("task.md"):
       found.append(p)
   contract = archive_contract(instruction)
-  if contract.get("root_only"):
-    found = [p for p in found if p not in contract["members"]]
+  if contract:
+    # Archive internals are checked inside their ZIP, never as loose files.
+    found = [p for p in found if p not in contract["members"] and not p.lower().startswith("templates/")]
   return found[:30]
 
 
@@ -3418,6 +3454,21 @@ class DeliveryWatch:
     return EARLY_DIRECTIVE.format(pct=int(prog * 100))
 
 
+def stagnant_observation(calls, results):
+  """Only static inspections can trigger a one-turn change of tools."""
+  if len(calls) != 1 or len(results) != 1:
+    return None
+  name, args, error = Agent._parse_call(calls[0])
+  if error or name not in {"shell", "read_file", "deliverable_status"}:
+    return None
+  if name == "shell":
+    command = args.get("command")
+    if not isinstance(command, str) or not re.fullmatch(
+        r"[ \t]*(?:pwd|ls(?:[ \t]+[\w./-]+)*)[ \t]*", command):
+      return None
+  return (name, json.dumps(args, sort_keys=True), results[0]["content"])
+
+
 class Agent:
   def __init__(self, session: Session, model: Model, tools: Tools, budget: Budget):
     self.s = session
@@ -3489,6 +3540,10 @@ class Agent:
     last_text = ""
     nudges = 0
     warned = False
+    last_observation = None
+    same_observation = 0
+    pause_once = None
+    redirects = 0
     last_call_sig = ""
     dup_streak = 0
     self.last_error = None
@@ -3551,20 +3606,24 @@ class Agent:
       if not warned and (near_time or near_steps):
         warned = True
         messages.append({"role": "user", "content": "Time or step budget for this phase is nearly up. Make sure every deliverable is written in its final form now, then reply with your summary."})
+      offered = specs
+      if pause_once:
+        offered = [t for t in specs if t.get("function", {}).get("name") != pause_once] or specs
+        pause_once = None
       try:
-        reply = await self.model.chat(messages, specs, until)
+        reply = await self.model.chat(messages, offered, until)
       except ModelError as exc:
         if exc.context_full:
           removed1 = compact(messages, keep_recent=4, cut=300)
           await self.s.log(f"{label}: context full; compacted {removed1} chars and retrying")
           try:
-            reply = await self.model.chat(messages, specs, until)
+            reply = await self.model.chat(messages, offered, until)
           except ModelError as exc2:
             if exc2.context_full:
               removed2 = _compact_aggressive(messages)
               await self.s.log(f"{label}: context still full; aggressive compaction removed {removed2} chars and retrying")
               try:
-                reply = await self.model.chat(messages, specs, until)
+                reply = await self.model.chat(messages, offered, until)
               except ModelError as exc3:
                 self.last_error = str(exc3)
                 await self.s.log(f"{label}: model failed after aggressive compaction: {exc3}")
@@ -3615,7 +3674,20 @@ class Agent:
         dup_streak = 1
       self.tools.pending_images = []
       tool_msgs = await self._execute_calls(calls, read_only, label)
-      if dup_streak >= 3 and tool_msgs:
+      observation = stagnant_observation(calls, tool_msgs)
+      same_observation = same_observation + 1 if observation and last_observation == observation else 1
+      last_observation = observation
+      if same_observation == 3 and redirects < 2 and not ABLATION_BARE and len(specs) > 1:
+        pause_once = observation[0]
+        redirects += 1
+        suggestion = ("Use the evidence already gathered to finish the plan or review, or examine a different source."
+                      if read_only else
+                      "Read the governing input directly, write the requested artifact, or fix a specific defect. "
+                      "If blocked, explain exactly what is missing.")
+        tool_msgs[-1]["content"] += (
+            f"\n[harness] Three identical {pause_once} observations. This tool is paused for one turn. " + suggestion)
+        await self.s.log(f"{label}: paused {pause_once} for one turn after three unchanged observations")
+      elif dup_streak >= 3 and tool_msgs:
         tool_msgs[-1]["content"] += (
             f"\n[harness] Loop detected: you repeated the exact same tool call(s) {dup_streak} times in a row. "
             "Do NOT repeat identical calls again; change your approach, write your deliverables, or finish and summarize."
@@ -3654,6 +3726,11 @@ def context_block(session: Session, rc: Recon) -> str:
   ]
   if rc.hints:
     parts.append("## File names in the instruction that look like deliverables (verify against the instruction)\n" + "\n".join(rc.hints))
+  package = archive_contract(getattr(session, "instruction", ""))
+  if package:
+    location = " at the archive root" if package["root_only"] else ""
+    parts.append("## Required files identified inside " + package["archive"] + location +
+                 " (check the brief for further deliverables and formats)\n" + ", ".join(package["members"]))
   if rc.validators:
     parts.append(
         "## Task-provided validator / verifier / oracle scripts discovered in the workspace\n"
